@@ -71,18 +71,18 @@ version = "0.3.2"
 optional = true
 
 [dependencies.byteorder]
-version = "1.5.0"
+version = "1.5.1"
 
 [dependencies.candle]
-version = "0.11.0"
+version = "0.11.1"
 package = "candle-core"
 
 [dependencies.candle-flash-attn]
-version = "0.11.0"
+version = "0.11.1"
 optional = true
 
 [dependencies.candle-nn]
-version = "0.11.0"
+version = "0.11.1"
 
 [dependencies.fancy-regex]
 version = "0.19.2"
@@ -96,20 +96,20 @@ optional = true
 version = "0.2.19"
 
 [dependencies.rand]
-version = "0.10.3"
+version = "0.10.5"
 
 [dependencies.rayon]
 version = "1.12.0"
 
 [dependencies.serde]
-version = "1.0.229"
+version = "1.0.230"
 features = ["derive"]
 
 [dependencies.serde_json]
-version = "1.0.154"
+version = "1.0.157"
 
 [dependencies.serde_plain]
 version = "1.0.2"
 
 [dependencies.tracing]
-version = "0.1.44"
+version = "0.1.45"

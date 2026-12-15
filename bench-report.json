@@ -1,0 +1,22 @@
+{
+  "avg_tokens_per_second": 128.0,
+  "peak_tokens_per_second": 128.0,
+  "sustained_sample_count": 1,
+  "sustained_duration_secs": 30,
+  "backend": "auto",
+  "device_name": "auto",
+  "batch_results": [
+    {
+      "batch_size": 1,
+      "tokens_per_second": 4.291025066662223
+    },
+    {
+      "batch_size": 4,
+      "tokens_per_second": 3.9243396327615736
+    },
+    {
+      "batch_size": 8,
+      "tokens_per_second": 3.9253866875241563
+    }
+  ]
+}

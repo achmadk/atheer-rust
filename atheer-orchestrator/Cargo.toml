@@ -11,6 +11,6 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
-candle-core = "0.11.0"
+candle-core = "0.11.1"
 atheer-core = { path = "../atheer-core" }
 atheer-memory-bank = { path = "../atheer-memory-bank" }
