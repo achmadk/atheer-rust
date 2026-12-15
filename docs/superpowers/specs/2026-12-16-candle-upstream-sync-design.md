@@ -159,6 +159,11 @@ blocks, normalized manifest. Only dependency/API alignment.
    `candle-transformers`) as `chore(deps): bump ...`. This is required for
    `git subtree pull` and keeps the sync diff separate.
 3. Leave untracked `bench-report.json` alone (does not block subtree).
+4. This design document is committed separately as `a50cfff`; it is not part
+   of the sync branch work. Note that `git subtree`'s `ensure_clean` rejects
+   staged as well as unstaged changes, so Phase 2 starts only after the eight
+   manifests are committed and `git status` shows no staged/modified tracked
+   files.
 
 ### Phase 1 — advance the fork
 
@@ -195,7 +200,10 @@ Conflict rules:
   upstream cfgs valid, never enabled); remove `candle-ug` and `ug`; switch
   tokenizers feature to `fancy-regex`; keep `wgpu`/`pollster`/`bytemuck`
   Android-gated at wgpu 30; keep the macOS `libc` pin; keep existing local
-  dep bumps (zip 9.9.0, yoke 0.8.4, etc.).
+  dep bumps (zip 9.9.0, yoke 0.8.4, etc.). Carry over every upstream target
+  stanza that has a corresponding file, including `[[example]] cutile` with
+  `required-features = ["cutile"]` — without the stanza, `cargo clippy
+  --all-targets` would compile `examples/cutile.rs` with the feature off.
 - **`lib.rs`**: keep clippy allow and Vulkan/NNAPI modules/exports; take
   upstream `StorageRef`/`StorageMutRef` exports and `ug` removal.
 - **`device.rs` / `storage.rs` / `tensor.rs` / `quantized/mod.rs`**:
@@ -214,7 +222,12 @@ Conflict rules:
 - **New local dirs/files** stay untouched:
   `nnapi_backend/`, `vulkan_backend_wgpu/`, `dummy_vulkan_backend.rs`,
   `quantized/vulkan.rs`.
-- **Tests**: take upstream test changes; keep local NNAPI/Vulkan test files.
+- **Tests**: take upstream test changes, then re-apply local additions on
+  top. In `tests/tensor_tests.rs` this means the compile-time `Tensor:
+  Send + Sync` guard (protects against the NNAPI raw-pointer regression); in
+  `tests/quantized_tests.rs` it means the Vulkan/NNAPI panic arms. Keep the
+  local `nnapi_tests.rs`, `nnapi_ahb_ffi_tests.rs`, and `vulkan_tests.rs`
+  files.
 
 ### Phase 3 — `candle-transformers`
 
@@ -228,8 +241,11 @@ Conflict rules:
 ### Phase 4 — `candle-coreml`
 
 1. No source pull.
-2. Confirm manifest resolves `candle-core`/`candle-nn` 0.11.1 to the local
-   path via `[patch.crates-io]`.
+2. Confirm the manifest's `candle-core = "0.11.1"` resolves to the local path
+   via `[patch.crates-io]`, and that `candle-nn = "0.11.1"` resolves from
+   crates.io. There is no local `candle-nn` crate and no patch entry for it
+   (the root entry is commented out); its own `candle-core` dependency is
+   what gets patched to the local path. Do not vendor or patch `candle-nn`.
 3. `cargo check -p candle-coreml`; fix only API breaks in its local code.
 
 ### Phase 5 — workspace fallout
@@ -237,7 +253,14 @@ Conflict rules:
 1. `cargo tree -i candle-core` must show exactly one package (0.11.1, path).
 2. Fix `atheer-*` compile breaks caused by Candle API changes (expected to
    be small; most Atheer code uses Tensor/Device APIs that are stable).
-3. Update `README.md` vendored-dependencies section: pinned release 0.11.1,
+3. Regenerate `Cargo.lock` here, after the local crates actually declare
+   0.11.1. Phase 0 leaves the lock stale on purpose: the manifest bumps
+   reference 0.11.1 before the vendored crate versions change, so no
+   resolvable lock exists until after Phase 2/3. Run `cargo update -p
+   candle-core -p candle-transformers` (or a plain `cargo check` refresh)
+   and commit the result as its own `chore(deps): refresh Cargo.lock`
+   commit — not folded into the subtree merge.
+4. Update `README.md` vendored-dependencies section: pinned release 0.11.1,
    fork branch `patched-v0.11.1`, flattened tip SHA, carried delta wording
    (drop `ug`, add `cutile` note if included), and any changed test counts.
    Update `CLAUDE.md` "820 tests" line only if the observed count changes.
@@ -272,7 +295,9 @@ If `cargo test --workspace` hits pre-existing ignored tests (3 in
    conflict resolutions.
 3. `chore(candle-transformers): sync src to upstream main (0.11.1)`.
 4. `chore(candle-coreml): align with candle 0.11.1`.
-5. `docs: update vendored dependency notes`.
+5. `chore(deps): refresh Cargo.lock` — lockfile regenerated after the
+   version bumps.
+6. `docs: update vendored dependency notes`.
 
 No push, no PR unless requested after verification.
 
@@ -288,6 +313,14 @@ No push, no PR unless requested after verification.
   declared; it stays disabled.
 - Drop `ug` entirely (upstream removed it).
 - Commit the pending dependency bumps separately before the subtree pull.
+- Leave `Cargo.lock` stale through Phase 0 and refresh it in a dedicated
+  commit after the local crates declare 0.11.1.
+- `candle-nn` stays a crates.io dependency; only its `candle-core` edge is
+  patched to the local path.
+- Carry all upstream target stanzas into the normalized manifests, including
+  `[[example]] cutile` with its required feature.
+- Re-apply local test additions (Send+Sync guard, Vulkan/NNAPI arms) on top
+  of upstream test changes.
 - Keep `candle-coreml` source untouched.
 
 ## Risks
