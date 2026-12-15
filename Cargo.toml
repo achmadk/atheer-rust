@@ -30,7 +30,7 @@ rust-version = "1.87"
 # Local forks of upstream crates
 # ═══════════════════════════════════════════════════════════════
 #
-# candle-transformers 0.11.0 — patched to add:
+# candle-transformers 0.11.1 — patched to add:
 #   - ModelWeights::kv_cache_snapshot()
 #   - ModelWeights::kv_cache_restore()
 [patch.crates-io]
