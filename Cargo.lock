@@ -3352,6 +3352,8 @@ version = "0.1.0"
 dependencies = [
  "atheer-accel",
  "atheer-core",
+ "atheer-hardware",
+ "candle-core",
  "clap",
  "criterion",
  "serde",

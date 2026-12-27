@@ -10,6 +10,10 @@ pub struct Model {
     pub weights: crate::weights::WeightsVariant,
     pub device: candle_core::Device,
     pub context_size: usize,
+    /// BOS token ID from GGUF `tokenizer.ggml.bos_token_id`.
+    pub bos_token_id: Option<u32>,
+    /// Whether GGUF metadata requests adding BOS (`tokenizer.ggml.add_bos_token`).
+    pub add_bos_token: bool,
     /// Recommended quantization format from the resolver (if used during loading).
     pub resolved_quant_format: Option<String>,
     /// Warning emitted by the resolver during format resolution.
@@ -114,13 +118,18 @@ impl Model {
 
         // Architecture-aware dispatch: reads general.architecture from GGUF
         // metadata and selects the appropriate ModelWeights implementation.
+        let metadata_context = context_length_from_metadata(&gguf.metadata);
+        let (bos_token_id, add_bos_token) = bos_config_from_metadata(&gguf.metadata);
         let variant = crate::weights::WeightsVariant::from_gguf(gguf, reader, &device)
             .map_err(|e| AtheerCoreError::ModelLoadFailed(format!("ModelWeights: {e}")))?;
+        let context_size = metadata_context.min(variant.max_supported_context());
 
         Ok(Self {
             weights: variant,
             device,
-            context_size: 4096,
+            context_size,
+            bos_token_id,
+            add_bos_token,
             resolved_quant_format: None,
             quant_format_warning: None,
         })
@@ -170,8 +179,11 @@ impl Model {
 
         // Architecture-aware dispatch: reads general.architecture from GGUF
         // metadata and selects the appropriate ModelWeights implementation.
+        let metadata_context = context_length_from_metadata(&gguf.metadata);
+        let (bos_token_id, add_bos_token) = bos_config_from_metadata(&gguf.metadata);
         let variant = crate::weights::WeightsVariant::from_gguf(gguf, &mut reader, &device)
             .map_err(|e| AtheerCoreError::ModelLoadFailed(format!("ModelWeights: {e}")))?;
+        let context_size = metadata_context.min(variant.max_supported_context());
 
         let (resolved_quant_format, quant_format_warning) = if let Some(ref mut res) = resolver {
             // Use a sensible default format; the caller can pass a custom
@@ -189,7 +201,9 @@ impl Model {
         Ok(Self {
             weights: variant,
             device,
-            context_size: 4096,
+            context_size,
+            bos_token_id,
+            add_bos_token,
             resolved_quant_format,
             quant_format_warning,
         })
@@ -225,6 +239,42 @@ impl KvCacheBridge for Model {
             .kv_cache_restore(snapshot)
             .map_err(|e| AtheerCoreError::KvCacheError(e.to_string()))
     }
+}
+
+/// BOS token configuration declared in GGUF metadata
+/// (`tokenizer.ggml.add_bos_token`, `tokenizer.ggml.bos_token_id`).
+/// Defaults to not adding BOS when the keys are absent so pre-existing
+/// tokenizer.json-driven behavior is unchanged.
+fn bos_config_from_metadata(
+    metadata: &std::collections::HashMap<String, candle_core::quantized::gguf_file::Value>,
+) -> (Option<u32>, bool) {
+    let bos = metadata
+        .get("tokenizer.ggml.bos_token_id")
+        .and_then(|v| v.to_u32().ok());
+    let add = metadata
+        .get("tokenizer.ggml.add_bos_token")
+        .and_then(|v| v.to_bool().ok())
+        .unwrap_or(false);
+    (bos, add)
+}
+
+/// Context length declared in GGUF metadata (`{arch}.context_length`),
+/// falling back to 4096 when absent. Callers clamp this to the loader's
+/// supported maximum via `WeightsVariant::max_supported_context`.
+fn context_length_from_metadata(
+    metadata: &std::collections::HashMap<String, candle_core::quantized::gguf_file::Value>,
+) -> usize {
+    let arch = metadata
+        .get("general.architecture")
+        .and_then(|v| v.to_string().ok())
+        .cloned();
+    let declared = arch.as_deref().and_then(|a| {
+        metadata
+            .get(&format!("{a}.context_length"))
+            .and_then(|v| v.to_u32().ok())
+            .map(|v| v as usize)
+    });
+    declared.unwrap_or(4096)
 }
 
 /// Map a [`crate::safe_content::SafeLoadError`] into the typed
@@ -265,6 +315,33 @@ mod tests {
     fn test_context_size_default() {
         // Can't construct a real model without GGUF; tests will need an actual file.
         // For now, verify the trait impl compiles and error paths work.
+    }
+
+    #[test]
+    fn test_context_length_from_metadata_declared() {
+        use candle_core::quantized::gguf_file::Value;
+        use std::collections::HashMap;
+        let mut meta: HashMap<String, Value> = HashMap::new();
+        meta.insert(
+            "general.architecture".to_string(),
+            Value::String("gemma4".to_string()),
+        );
+        meta.insert("gemma4.context_length".to_string(), Value::U32(131072));
+        assert_eq!(context_length_from_metadata(&meta), 131072);
+    }
+
+    #[test]
+    fn test_context_length_from_metadata_fallback() {
+        use candle_core::quantized::gguf_file::Value;
+        use std::collections::HashMap;
+        let mut meta: HashMap<String, Value> = HashMap::new();
+        meta.insert(
+            "general.architecture".to_string(),
+            Value::String("llama".to_string()),
+        );
+        // No llama.context_length key -> historical default.
+        assert_eq!(context_length_from_metadata(&meta), 4096);
+        assert_eq!(context_length_from_metadata(&HashMap::new()), 4096);
     }
 
     /// S6 (closes G1 regression): `from_gguf_reader` — the path used by the

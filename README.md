@@ -155,6 +155,8 @@ The NNAPI backend provides acceleration via Android's Neural Networks API using 
 - Compile target API 26+; NNAPI device discovery requires Android 10 / API 29+ at runtime
 - Cross-compilation: `cargo ndk -t arm64-v8a --platform 26 build -p atheer-accel`
 
+**Status (2026-12-27, OpenSpec `gemma4-and-android-gpu-performance`):** NNAPI is **de-scoped from performance claims**. Code audit (`openspec/changes/gemma4-and-android-gpu-performance/notes/nnapi-audit.md`) found quantized GGUF tensors are rejected at load on the NNAPI device (`quantized tensors are not supported on NNAPI` in vendored candle) and the NNAPI storage backend lacks ops the Gemma forward needs (reduce/RMSNorm, cmp/where, `to_dtype`, index_select). The committed Android GPU path is Vulkan/wgpu quantized kernels; NNAPI probing/selection remains in place but must not be cited for tok/s claims until op coverage lands and is validated on physical hardware.
+
 ### Vulkan Backend (Android GPU)
 
 The Vulkan backend accelerates matrix-vector multiplication and attention using custom GLSL compute shaders compiled to SPIR-V at build time via `naga`:
@@ -474,22 +476,23 @@ The current pinned release is **0.11.0**. The local fork branch `patched-v0.11.0
 
 The unused `candle-core/src/vulkan_backend_old/`, `candle-core/shaders/`, and `candle-core/build.rs` artifacts were removed after the WGSL backend replaced the old GLSL pipeline. The live shaders under `atheer-accel/shaders/` are separate from `candle-core`: they are the GLSL inputs for the `atheer-accel` Vulkan backend and must remain.
 
-Carried delta vs upstream: `candle-core/Cargo.toml` pins `wgpu = "30.0"` (upstream 0.11.0 pins wgpu 22), with `vulkan_backend_wgpu/device.rs` adapted to the v30 API — `request_adapter` returns `Result`, single-arg `request_device`, `DeviceDescriptor` gains `experimental_features` + `trace`, `RequestAdapterOptions` gains `apply_limit_buckets`, `entry_point: Some(..)`, `bind_group_layouts` entries wrapped in `Some`, push constants replaced by `immediate_size: 0`, `get_mapped_range()` returns `Result`. Re-apply both the version pin and the device.rs adaptations after every upstream retree. The NNAPI backend carries a further local delta: `tensor.rs` gains `Storage::Cpu ↔ Device::Nnapi` transfer arms in the Vulkan-gated `to_device`, and `storage.rs` wires `Storage::unary_impl` to `NnapiStorage::unary_impl` (relu/tanh/logistic) — both are required by `candle-core/tests/nnapi_tests.rs`; re-apply them after every upstream retree. Workspace `rust-version` is 1.87 (wgpu 30 MSRV).
+Carried delta vs upstream: `candle-core/Cargo.toml` pins `wgpu = "30.0"` (upstream 0.11.0 pins wgpu 22), with `vulkan_backend_wgpu/device.rs` adapted to the v30 API — `request_adapter` returns `Result`, single-arg `request_device`, `DeviceDescriptor` gains `experimental_features` + `trace`, `RequestAdapterOptions` gains `apply_limit_buckets`, `entry_point: Some(..)`, `bind_group_layouts` entries wrapped in `Some`, push constants replaced by `immediate_size: 0`, `get_mapped_range()` returns `Result`. Re-apply both the version pin and the device.rs adaptations after every upstream retree. The Vulkan quantized-inference path is a further local delta (all Android-gated): `quantized/vulkan.rs` `QVulkanStorage` is GPU-resident (packed blocks uploaded at load, CPU `dequantize()` for Q4_0/Q8_0/Q4K/Q8K at load time only) with a real `fwd()` dispatching WGSL quantized MV/MM kernels (`QUANTIZED_DEQUANT_HELPERS`/`QUANTIZED_MV_SHADER`/`QUANTIZED_MM_SHADER` in `vulkan_backend_wgpu/shaders.rs`, `dispatch_quantized` + `QuantizedMeta` in `device.rs`; dtype codes Q4_0/Q8_0/Q4K), and `vulkan_backend_wgpu/mod.rs` implements `to_dtype` (F32/F16/BF16/U32 sources) and `cmp` (→U32) via CPU round-trip following the existing unary-op pattern. Re-apply after every upstream retree. The NNAPI backend carries a further local delta: `tensor.rs` gains `Storage::Cpu ↔ Device::Nnapi` transfer arms in the Vulkan-gated `to_device`, and `storage.rs` wires `Storage::unary_impl` to `NnapiStorage::unary_impl` (relu/tanh/logistic) — both are required by `candle-core/tests/nnapi_tests.rs`; re-apply them after every upstream retree. Workspace `rust-version` is 1.87 (wgpu 30 MSRV).
 
 ### `candle-transformers`
 
-The vendored `candle-transformers` crate is a tracked copy of the crates.io package, not a subtree. It is pinned to **0.11.0** and carries three local changes:
+The vendored `candle-transformers` crate is a tracked copy of the crates.io package, not a subtree. It is pinned to **0.11.0** and carries four local changes:
 
 - `#![allow(clippy::all)]` for the vendored upstream source;
-- `quantized_llama::ModelWeights::kv_cache_snapshot()` and `kv_cache_restore()` for checkpoint persistence;
-- `quantized_lfm2::ModelWeights::clear_kv_cache()` for resetting Attention and ShortConv state.
+- `quantized_llama::ModelWeights::kv_cache_snapshot()`, `kv_cache_restore()`, and `truncate_kv_cache(seq_len)` for checkpoint persistence and speculative draft rollback;
+- `quantized_lfm2::ModelWeights::clear_kv_cache()` for resetting Attention and ShortConv state;
+- `models/quantized_gemma4.rs` (**new file**, adapted from upstream `quantized_gemma3.rs` for the `gemma4` GGUF architecture: shared-KV layers, per-layer embeddings, dual SWA/global head dims, GELU FFN, final logit softcapping, `truncate_kv_cache(seq_len)` for speculative draft rollback) plus `pub mod quantized_gemma4;` in `models/mod.rs`. Atheer dispatch lives in `atheer-core/src/weights.rs` (`WeightsVariant::Gemma4`), not in the vendored crate.
 
 **Update procedure:**
 
 ```bash
 # Replace only src/ with the next candle-transformers package source.
 # Preserve Cargo.toml.orig, Cargo.lock, Cargo.toml, README.md, and tests/.
-# Re-apply the three local changes above, then update candle-core and
+# Re-apply the four local changes above, then update candle-core and
 # candle-nn versions in the normalized Cargo.toml.
 ```
 

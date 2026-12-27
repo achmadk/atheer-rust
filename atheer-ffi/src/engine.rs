@@ -244,6 +244,21 @@ impl AtheerEngine {
     }
 }
 
+/// Mobile RAM-policy default context cap applied when
+/// `AtheerConfig.max_context_len` is `None`.
+const DEFAULT_CONTEXT_CAP: usize = 8192;
+
+/// Effective engine context length: the model's supported context
+/// clamped by the config cap (`None` → policy default, `Some(0)` →
+/// uncapped/model-declared context, `Some(n)` → at most n).
+fn effective_max_seq_len(model_context: usize, cap: Option<u32>) -> usize {
+    match cap {
+        Some(0) => model_context,
+        Some(n) => model_context.min(n as usize),
+        None => model_context.min(DEFAULT_CONTEXT_CAP),
+    }
+}
+
 /// Parse a parameter count from a model ID string.
 ///
 /// Heuristic: looks for patterns like "700M", "1.5B", "7B" in the model ID.
@@ -422,11 +437,10 @@ impl AtheerEngine {
             ..Default::default()
         };
 
-        let mut engine =
-            InferenceEngine::new(model, tokenizer, sampling_config, 4096).map_err(|e| {
-                AtheerError::ModelLoadFailed {
-                    msg: format!("Device validation: {e}"),
-                }
+        let max_seq_len = effective_max_seq_len(model.context_size(), self.config.max_context_len);
+        let mut engine = InferenceEngine::new(model, tokenizer, sampling_config, max_seq_len)
+            .map_err(|e| AtheerError::ModelLoadFailed {
+                msg: format!("Device validation: {e}"),
             })?;
 
         // Wire checkpoint directory and model-id for lifecycle persistence
@@ -860,8 +874,9 @@ impl AtheerEngine {
             ..Default::default()
         };
 
+        let max_seq_len = effective_max_seq_len(model.context_size(), self.config.max_context_len);
         let engine =
-            InferenceEngine::new(model, tokenizer, sampling_config, 4096).map_err(|e| {
+            InferenceEngine::new(model, tokenizer, sampling_config, max_seq_len).map_err(|e| {
                 AtheerError::ModelLoadFailed {
                     msg: format!("Draft engine init: {e}"),
                 }
@@ -1880,6 +1895,19 @@ mod tests {
             tokenizer_path: Some("/tmp/test-tokenizer.json".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_effective_max_seq_len_policy() {
+        // None -> RAM-policy default cap (8192), applied to large contexts.
+        assert_eq!(effective_max_seq_len(131072, None), 8192);
+        // Small model contexts pass through unchanged.
+        assert_eq!(effective_max_seq_len(4096, None), 4096);
+        // Some(0) -> uncapped (model-declared, loader-supported context).
+        assert_eq!(effective_max_seq_len(131072, Some(0)), 131072);
+        // Some(n) -> explicit cap.
+        assert_eq!(effective_max_seq_len(131072, Some(2048)), 2048);
+        assert_eq!(effective_max_seq_len(1024, Some(2048)), 1024);
     }
 
     #[test]

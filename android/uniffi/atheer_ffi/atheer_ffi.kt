@@ -31,6 +31,9 @@ import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import uniffi.atheer_core.FfiConverterTypeModelCredential
+import uniffi.atheer_core.ModelCredential
+import uniffi.atheer_core.RustBuffer as RustBufferModelCredential
 
 // This is a helper for safely working with byte buffers returned from the Rust code.
 // A rust-owned buffer is represented by its capacity, its current length, and a
@@ -98,6 +101,43 @@ internal open class ForeignBytes : Structure() {
     @JvmField var data: Pointer? = null
 
     class ByValue : ForeignBytes(), Structure.ByValue
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Only `lower` is valid — zero-copy byte buffers only flow foreign -> Rust,
+// and only in argument position. `lift`, `read`, `write`, and
+// `allocationSize` have no sound implementation here and all panic at
+// runtime. The `FfiConverter` interface is implemented so that the
+// compiler enforces the full method set (rather than relying on eyeball).
+//
+// The provided `ByteBuffer` MUST be direct — only direct buffers have a
+// stable native address that JNA can expose via `getDirectBufferPointer`.
+// The returned `ForeignBytes.ByValue` is only valid for the duration of
+// the FFI call; the Rust side treats it as a borrow.
+internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, ForeignBytes.ByValue> {
+    override fun lower(value: java.nio.ByteBuffer): ForeignBytes.ByValue {
+        require(value.isDirect) { "UniFFI zero-copy &[u8] requires a direct ByteBuffer. Use ByteBuffer.allocateDirect()." }
+        val remaining = value.remaining()
+        val fb = ForeignBytes.ByValue()
+        fb.len = remaining
+        // Zero-length direct buffers: skip getDirectBufferPointer (platform-variable behavior)
+        // and pass null. The Rust side treats (null, 0) as &[].
+        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)
+        return fb
+    }
+
+    override fun lift(value: ForeignBytes.ByValue): java.nio.ByteBuffer =
+        error("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+
+    override fun read(buf: java.nio.ByteBuffer): java.nio.ByteBuffer =
+        error("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+
+    override fun write(value: java.nio.ByteBuffer, buf: java.nio.ByteBuffer): Unit =
+        error("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+
+    override fun allocationSize(value: java.nio.ByteBuffer): ULong =
+        error("ByRef bytes have no RustBuffer allocation size: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
 }
 /**
  * The FfiConverter interface handles converter types to and from the FFI
@@ -636,30 +676,44 @@ internal object IntegrityCheckingUniffiLib {
         uniffiCheckContractApiVersion(this)
         uniffiCheckApiChecksums(this)
     }
+
+    internal fun ensureInitialized() = Unit
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_crash_log_path(
-    ): Short
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_generate_stream(
-    ): Short
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_generate_sync(
-    ): Short
+    ): Int
+    external fun uniffi_atheer_ffi_checksum_method_atheerengine_has_checkpoint(
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_initialize(
-    ): Short
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_is_initialized(
-    ): Short
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_load_draft(
-    ): Short
+    ): Int
+    external fun uniffi_atheer_ffi_checksum_method_atheerengine_on_background(
+    ): Int
+    external fun uniffi_atheer_ffi_checksum_method_atheerengine_on_foreground(
+    ): Int
+    external fun uniffi_atheer_ffi_checksum_method_atheerengine_on_low_memory(
+    ): Int
+    external fun uniffi_atheer_ffi_checksum_method_atheerengine_on_terminate(
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_poll_stream_token(
-    ): Short
+    ): Int
+    external fun uniffi_atheer_ffi_checksum_method_atheerengine_reload_guardrail_patterns(
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_set_mode(
-    ): Short
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_status(
-    ): Short
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_stream_done(
-    ): Short
+    ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_unload_draft(
-    ): Short
+    ): Int
     external fun uniffi_atheer_ffi_checksum_constructor_atheerengine_new(
-    ): Short
+    ): Int
     external fun ffi_atheer_ffi_uniffi_contract_version(
     ): Int
 
@@ -676,8 +730,11 @@ internal object UniffiLib {
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "atheer_ffi"))
+        uniffi.atheer_core.uniffiEnsureInitialized()
         
     }
+
+    internal fun ensureInitialized() = Unit
     external fun uniffi_atheer_ffi_fn_clone_atheerengine(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     external fun uniffi_atheer_ffi_fn_free_atheerengine(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -690,14 +747,26 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_atheer_ffi_fn_method_atheerengine_generate_sync(`ptr`: Long,`request`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_atheer_ffi_fn_method_atheerengine_has_checkpoint(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_atheer_ffi_fn_method_atheerengine_initialize(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_atheer_ffi_fn_method_atheerengine_is_initialized(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     external fun uniffi_atheer_ffi_fn_method_atheerengine_load_draft(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_atheer_ffi_fn_method_atheerengine_on_background(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_atheer_ffi_fn_method_atheerengine_on_foreground(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_atheer_ffi_fn_method_atheerengine_on_low_memory(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_atheer_ffi_fn_method_atheerengine_on_terminate(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_atheer_ffi_fn_method_atheerengine_poll_stream_token(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_atheer_ffi_fn_method_atheerengine_reload_guardrail_patterns(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_atheer_ffi_fn_method_atheerengine_set_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_atheer_ffi_fn_method_atheerengine_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -721,7 +790,7 @@ internal object UniffiLib {
     external fun ffi_atheer_ffi_rust_future_free_u8(`handle`: Long,
     ): Unit
     external fun ffi_atheer_ffi_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
+    ): Int
     external fun ffi_atheer_ffi_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
     external fun ffi_atheer_ffi_rust_future_cancel_i8(`handle`: Long,
@@ -737,7 +806,7 @@ internal object UniffiLib {
     external fun ffi_atheer_ffi_rust_future_free_u16(`handle`: Long,
     ): Unit
     external fun ffi_atheer_ffi_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Short
+    ): Int
     external fun ffi_atheer_ffi_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
     external fun ffi_atheer_ffi_rust_future_cancel_i16(`handle`: Long,
@@ -825,40 +894,58 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_crash_log_path() != 8200.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_crash_log_path() and 0xFFFF) != 3967) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_generate_stream() != 24474.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_generate_stream() and 0xFFFF) != 10805) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_generate_sync() != 54248.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_generate_sync() and 0xFFFF) != 7230) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_initialize() != 44585.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_has_checkpoint() and 0xFFFF) != 50329) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_is_initialized() != 58606.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_initialize() and 0xFFFF) != 2611) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_load_draft() != 37769.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_is_initialized() and 0xFFFF) != 37127) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_poll_stream_token() != 5136.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_load_draft() and 0xFFFF) != 20117) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_set_mode() != 57912.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_on_background() and 0xFFFF) != 35132) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_status() != 34605.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_on_foreground() and 0xFFFF) != 9317) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_stream_done() != 16552.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_on_low_memory() and 0xFFFF) != 10358) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_method_atheerengine_unload_draft() != 38063.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_on_terminate() and 0xFFFF) != 44477) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_atheer_ffi_checksum_constructor_atheerengine_new() != 13467.toShort()) {
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_poll_stream_token() and 0xFFFF) != 57068) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_reload_guardrail_patterns() and 0xFFFF) != 59213) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_set_mode() and 0xFFFF) != 32162) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_status() and 0xFFFF) != 7139) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_stream_done() and 0xFFFF) != 48624) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_atheer_ffi_checksum_method_atheerengine_unload_draft() and 0xFFFF) != 21996) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_atheer_ffi_checksum_constructor_atheerengine_new() and 0xFFFF) != 32973) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -867,10 +954,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
  * @suppress
  */
 public fun uniffiEnsureInitialized() {
-    IntegrityCheckingUniffiLib
-    // UniffiLib() initialized as objects are used, but we still need to explicitly
-    // reference it so initialization across crates works as expected.
-    UniffiLib
+    // Call arbitrary methods on IntegrityCheckingUniffiLib and UniffiLib to ensure that
+    // their init blocks run. This ensures initialization across crates works as expected.
+    IntegrityCheckingUniffiLib.ensureInitialized()
+    UniffiLib.ensureInitialized()
 }
 
 // Async support
@@ -1167,6 +1254,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
+    }
+}
+
 
 // This template implements a class for working with a Rust struct via a handle
 // to the live Rust struct on the other side of the FFI.
@@ -1271,13 +1377,46 @@ public interface AtheerEngineInterface {
     
     fun `generateSync`(`request`: GenerationRequest): GenerationResponse
     
+    /**
+     * Check if a valid checkpoint exists and can be restored.
+     * Used by mobile apps to decide whether to show a cold-start screen.
+     */
+    fun `hasCheckpoint`(): kotlin.Boolean
+    
     fun `initialize`()
     
     fun `isInitialized`(): kotlin.Boolean
     
     fun `loadDraft`(`path`: kotlin.String)
     
+    /**
+     * Save a full KV cache checkpoint to disk on app background.
+     * Best-effort: logs errors, never panics.
+     */
+    fun `onBackground`()
+    
+    /**
+     * Restore KV cache from the latest checkpoint on app foreground.
+     * Returns `true` if a valid checkpoint was restored.
+     */
+    fun `onForeground`(): kotlin.Boolean
+    
+    /**
+     * Respond to low-memory pressure by saving an LZ4-compressed L3 snapshot
+     * and optionally clearing GPU-side KV cache.
+     * Best-effort: never panics, never clears cache if save failed.
+     */
+    fun `onLowMemory`()
+    
+    /**
+     * Flush any pending checkpoint on app termination.
+     * Best-effort: never panics.
+     */
+    fun `onTerminate`()
+    
     fun `pollStreamToken`(): kotlin.String?
+    
+    fun `reloadGuardrailPatterns`()
     
     fun `setMode`(`mode`: AtheerInferenceMode)
     
@@ -1319,6 +1458,7 @@ open class AtheerEngine: Disposable, AutoCloseable, AtheerEngineInterface
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_atheer_ffi_fn_constructor_atheerengine_new(
     
+        
         FfiConverterTypeAtheerConfig.lower(`config`),_status)
 }
     )
@@ -1328,6 +1468,11 @@ open class AtheerEngine: Disposable, AutoCloseable, AtheerEngineInterface
 
     private val wasDestroyed = AtomicBoolean(false)
     private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
 
     override fun destroy() {
         // Only allow a single call to this method.
@@ -1414,6 +1559,7 @@ open class AtheerEngine: Disposable, AutoCloseable, AtheerEngineInterface
     uniffiRustCallWithError(AtheerException) { _status ->
     UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_generate_stream(
         it,
+        
         FfiConverterTypeGenerationRequest.lower(`request`),_status)
 }
     }
@@ -1427,7 +1573,25 @@ open class AtheerEngine: Disposable, AutoCloseable, AtheerEngineInterface
     uniffiRustCallWithError(AtheerException) { _status ->
     UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_generate_sync(
         it,
+        
         FfiConverterTypeGenerationRequest.lower(`request`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Check if a valid checkpoint exists and can be restored.
+     * Used by mobile apps to decide whether to show a cold-start screen.
+     */override fun `hasCheckpoint`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_has_checkpoint(
+        it,
+        _status)
 }
     }
     )
@@ -1467,7 +1631,74 @@ open class AtheerEngine: Disposable, AutoCloseable, AtheerEngineInterface
     uniffiRustCallWithError(AtheerException) { _status ->
     UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_load_draft(
         it,
+        
         FfiConverterString.lower(`path`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Save a full KV cache checkpoint to disk on app background.
+     * Best-effort: logs errors, never panics.
+     */override fun `onBackground`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_on_background(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Restore KV cache from the latest checkpoint on app foreground.
+     * Returns `true` if a valid checkpoint was restored.
+     */override fun `onForeground`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_on_foreground(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Respond to low-memory pressure by saving an LZ4-compressed L3 snapshot
+     * and optionally clearing GPU-side KV cache.
+     * Best-effort: never panics, never clears cache if save failed.
+     */override fun `onLowMemory`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_on_low_memory(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Flush any pending checkpoint on app termination.
+     * Best-effort: never panics.
+     */override fun `onTerminate`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_on_terminate(
+        it,
+        _status)
 }
     }
     
@@ -1487,12 +1718,26 @@ open class AtheerEngine: Disposable, AutoCloseable, AtheerEngineInterface
     
 
     
+    @Throws(AtheerException::class)override fun `reloadGuardrailPatterns`()
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(AtheerException) { _status ->
+    UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_reload_guardrail_patterns(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    
     @Throws(AtheerException::class)override fun `setMode`(`mode`: AtheerInferenceMode)
         = 
     callWithHandle {
     uniffiRustCallWithError(AtheerException) { _status ->
     UniffiLib.uniffi_atheer_ffi_fn_method_atheerengine_set_mode(
         it,
+        
         FfiConverterTypeAtheerInferenceMode.lower(`mode`),_status)
 }
     }
@@ -1581,11 +1826,20 @@ public object FfiConverterTypeAtheerEngine: FfiConverter<AtheerEngine, Long> {
 data class AtheerConfig (
     var `modelPath`: kotlin.String?
     , 
+    var `tokenizerPath`: kotlin.String?
+    , 
     var `modelId`: kotlin.String?
     , 
     var `draftModelPath`: kotlin.String?
     , 
     var `adaptive`: kotlin.Boolean
+    , 
+    /**
+     * Effective context-length cap in tokens. `None` applies the mobile
+     * RAM-policy default (8192); `Some(0)` means uncapped (the model's
+     * GGUF-declared, loader-supported context); `Some(n)` caps at n.
+     */
+    var `maxContextLen`: kotlin.UInt?
     , 
     var `maxTokens`: kotlin.UInt
     , 
@@ -1598,6 +1852,127 @@ data class AtheerConfig (
     var `memoryBankSizeMb`: kotlin.UInt
     , 
     var `standbyDraftPath`: kotlin.String?
+    , 
+    var `backendType`: AtheerBackendType?
+    , 
+    var `coremlModelPath`: kotlin.String?
+    , 
+    /**
+     * Directory for KV cache checkpoint files. When set, enables checkpoint persistence.
+     */
+    var `checkpointDir`: kotlin.String?
+    , 
+    /**
+     * Maximum number of checkpoint generations to retain (default: 3).
+     */
+    var `maxCheckpoints`: kotlin.UInt
+    , 
+    /**
+     * Checkpoint TTL in hours (0 = no TTL-based expiry).
+     */
+    var `checkpointTtlHours`: kotlin.UInt
+    , 
+    /**
+     * Enable checkpoint save on app background.
+     */
+    var `checkpointOnBackground`: kotlin.Boolean
+    , 
+    /**
+     * Enable KV cache restore on app foreground.
+     */
+    var `restoreOnForeground`: kotlin.Boolean
+    , 
+    /**
+     * Enable LZ4-compressed checkpoint on low memory.
+     */
+    var `checkpointOnLowMemory`: kotlin.Boolean
+    , 
+    /**
+     * Enable final checkpoint on app terminate.
+     */
+    var `checkpointOnTerminate`: kotlin.Boolean
+    , 
+    /**
+     * Clear GPU-side KV cache after low-memory checkpoint.
+     */
+    var `clearOnLowMemory`: kotlin.Boolean
+    , 
+    /**
+     * 32-byte AES-256 key for cache/checkpoint encryption.
+     * When set alongside `checkpoint_dir`, enables encrypted L3 persistence.
+     * If `checkpoint_dir` is set but this is `None`, an ephemeral key is
+     * generated per session (cache is still encrypted but unrecoverable
+     * after process exit — same security level for V1).
+     */
+    var `cacheEncryptionKey`: kotlin.ByteArray?
+    , 
+    var `modelCredential`: ModelCredential?
+    , 
+    /**
+     * Runtime privacy mode. When set to `Ephemeral`, the engine skips crash
+     * report writes, L3 cache persistence, and suppresses tracing output.
+     * When set to `Audited`, additional decision-point logging is enabled.
+     * Default (`None`) means normal operation with no restrictions.
+     */
+    var `privacyMode`: AtheerPrivacyMode?
+    , 
+    /**
+     * Raw Ed25519 public key bytes (32 bytes) for model signature verification.
+     * When set, `SecurityAudit.enable_signature_verify` is enabled and the
+     * engine verifies the model file against a `.gguf.sig` detached signature
+     * before loading.
+     */
+    var `modelSignaturePublicKey`: kotlin.ByteArray?
+    , 
+    /**
+     * Expected SHA-256 hash of the model file, hex-encoded (64 hex chars).
+     * When set, the engine verifies the model file hash before loading.
+     * Computed via streaming SHA-256 at load time.
+     */
+    var `modelExpectedSha256`: kotlin.String?
+    , 
+    /**
+     * Guardrail detection level. Default (`None`) means disabled.
+     */
+    var `guardrailLevel`: AtheerGuardrailLevel?
+    , 
+    /**
+     * Path to a sidecar JSON pattern file for guardrail detection.
+     */
+    var `guardrailPatternsPath`: kotlin.String?
+    , 
+    /**
+     * Additional custom patterns appended to the guardrail pattern set.
+     */
+    var `guardrailCustomPatterns`: List<kotlin.String>
+    , 
+    /**
+     * GPU fence timeout in milliseconds. When set, GPU dispatches that exceed
+     * this duration are treated as hung and trigger a crash/fallback.
+     * Default (None) means no timeout enforcement.
+     */
+    var `gpuFenceTimeoutMs`: kotlin.ULong?
+    , 
+    /**
+     * Enable GPU execution sandbox via Android IsolatedService.
+     * Default true on Android, false on other platforms.
+     */
+    var `sandboxEnabled`: kotlin.Boolean
+    , 
+    /**
+     * Maximum worker process crashes before permanent CPU fallback (default: 3).
+     */
+    var `maxWorkerCrashes`: kotlin.UInt
+    , 
+    /**
+     * Sliding window in seconds for crash counting (default: 300).
+     */
+    var `workerRestartWindowSecs`: kotlin.ULong
+    , 
+    /**
+     * Number of KV pages to accumulate before sending as a single batch (default: 8).
+     */
+    var `kvPageBatchSize`: kotlin.UInt
     
 ){
     
@@ -1617,40 +1992,115 @@ public object FfiConverterTypeAtheerConfig: FfiConverterRustBuffer<AtheerConfig>
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterFloat.read(buf),
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeAtheerBackendType.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
+            FfiConverterOptionalTypeModelCredential.read(buf),
+            FfiConverterOptionalTypeAtheerPrivacyMode.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeAtheerGuardrailLevel.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
     override fun allocationSize(value: AtheerConfig) = (
             FfiConverterOptionalString.allocationSize(value.`modelPath`) +
+            FfiConverterOptionalString.allocationSize(value.`tokenizerPath`) +
             FfiConverterOptionalString.allocationSize(value.`modelId`) +
             FfiConverterOptionalString.allocationSize(value.`draftModelPath`) +
             FfiConverterBoolean.allocationSize(value.`adaptive`) +
+            FfiConverterOptionalUInt.allocationSize(value.`maxContextLen`) +
             FfiConverterUInt.allocationSize(value.`maxTokens`) +
             FfiConverterFloat.allocationSize(value.`temperature`) +
             FfiConverterString.allocationSize(value.`quantization`) +
             FfiConverterBoolean.allocationSize(value.`adaptiveHandoff`) +
             FfiConverterUInt.allocationSize(value.`memoryBankSizeMb`) +
-            FfiConverterOptionalString.allocationSize(value.`standbyDraftPath`)
+            FfiConverterOptionalString.allocationSize(value.`standbyDraftPath`) +
+            FfiConverterOptionalTypeAtheerBackendType.allocationSize(value.`backendType`) +
+            FfiConverterOptionalString.allocationSize(value.`coremlModelPath`) +
+            FfiConverterOptionalString.allocationSize(value.`checkpointDir`) +
+            FfiConverterUInt.allocationSize(value.`maxCheckpoints`) +
+            FfiConverterUInt.allocationSize(value.`checkpointTtlHours`) +
+            FfiConverterBoolean.allocationSize(value.`checkpointOnBackground`) +
+            FfiConverterBoolean.allocationSize(value.`restoreOnForeground`) +
+            FfiConverterBoolean.allocationSize(value.`checkpointOnLowMemory`) +
+            FfiConverterBoolean.allocationSize(value.`checkpointOnTerminate`) +
+            FfiConverterBoolean.allocationSize(value.`clearOnLowMemory`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`cacheEncryptionKey`) +
+            FfiConverterOptionalTypeModelCredential.allocationSize(value.`modelCredential`) +
+            FfiConverterOptionalTypeAtheerPrivacyMode.allocationSize(value.`privacyMode`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`modelSignaturePublicKey`) +
+            FfiConverterOptionalString.allocationSize(value.`modelExpectedSha256`) +
+            FfiConverterOptionalTypeAtheerGuardrailLevel.allocationSize(value.`guardrailLevel`) +
+            FfiConverterOptionalString.allocationSize(value.`guardrailPatternsPath`) +
+            FfiConverterSequenceString.allocationSize(value.`guardrailCustomPatterns`) +
+            FfiConverterOptionalULong.allocationSize(value.`gpuFenceTimeoutMs`) +
+            FfiConverterBoolean.allocationSize(value.`sandboxEnabled`) +
+            FfiConverterUInt.allocationSize(value.`maxWorkerCrashes`) +
+            FfiConverterULong.allocationSize(value.`workerRestartWindowSecs`) +
+            FfiConverterUInt.allocationSize(value.`kvPageBatchSize`)
     )
 
     override fun write(value: AtheerConfig, buf: ByteBuffer) {
             FfiConverterOptionalString.write(value.`modelPath`, buf)
+            FfiConverterOptionalString.write(value.`tokenizerPath`, buf)
             FfiConverterOptionalString.write(value.`modelId`, buf)
             FfiConverterOptionalString.write(value.`draftModelPath`, buf)
             FfiConverterBoolean.write(value.`adaptive`, buf)
+            FfiConverterOptionalUInt.write(value.`maxContextLen`, buf)
             FfiConverterUInt.write(value.`maxTokens`, buf)
             FfiConverterFloat.write(value.`temperature`, buf)
             FfiConverterString.write(value.`quantization`, buf)
             FfiConverterBoolean.write(value.`adaptiveHandoff`, buf)
             FfiConverterUInt.write(value.`memoryBankSizeMb`, buf)
             FfiConverterOptionalString.write(value.`standbyDraftPath`, buf)
+            FfiConverterOptionalTypeAtheerBackendType.write(value.`backendType`, buf)
+            FfiConverterOptionalString.write(value.`coremlModelPath`, buf)
+            FfiConverterOptionalString.write(value.`checkpointDir`, buf)
+            FfiConverterUInt.write(value.`maxCheckpoints`, buf)
+            FfiConverterUInt.write(value.`checkpointTtlHours`, buf)
+            FfiConverterBoolean.write(value.`checkpointOnBackground`, buf)
+            FfiConverterBoolean.write(value.`restoreOnForeground`, buf)
+            FfiConverterBoolean.write(value.`checkpointOnLowMemory`, buf)
+            FfiConverterBoolean.write(value.`checkpointOnTerminate`, buf)
+            FfiConverterBoolean.write(value.`clearOnLowMemory`, buf)
+            FfiConverterOptionalByteArray.write(value.`cacheEncryptionKey`, buf)
+            FfiConverterOptionalTypeModelCredential.write(value.`modelCredential`, buf)
+            FfiConverterOptionalTypeAtheerPrivacyMode.write(value.`privacyMode`, buf)
+            FfiConverterOptionalByteArray.write(value.`modelSignaturePublicKey`, buf)
+            FfiConverterOptionalString.write(value.`modelExpectedSha256`, buf)
+            FfiConverterOptionalTypeAtheerGuardrailLevel.write(value.`guardrailLevel`, buf)
+            FfiConverterOptionalString.write(value.`guardrailPatternsPath`, buf)
+            FfiConverterSequenceString.write(value.`guardrailCustomPatterns`, buf)
+            FfiConverterOptionalULong.write(value.`gpuFenceTimeoutMs`, buf)
+            FfiConverterBoolean.write(value.`sandboxEnabled`, buf)
+            FfiConverterUInt.write(value.`maxWorkerCrashes`, buf)
+            FfiConverterULong.write(value.`workerRestartWindowSecs`, buf)
+            FfiConverterUInt.write(value.`kvPageBatchSize`, buf)
     }
 }
 
@@ -1715,6 +2165,10 @@ data class GenerationRequest (
     var `maxTokens`: kotlin.UInt
     , 
     var `temperature`: kotlin.Float
+    , 
+    var `jsonSchema`: kotlin.String?
+    , 
+    var `tools`: List<ToolDefinition>
     
 ){
     
@@ -1734,19 +2188,25 @@ public object FfiConverterTypeGenerationRequest: FfiConverterRustBuffer<Generati
             FfiConverterString.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterFloat.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeToolDefinition.read(buf),
         )
     }
 
     override fun allocationSize(value: GenerationRequest) = (
             FfiConverterString.allocationSize(value.`prompt`) +
             FfiConverterUInt.allocationSize(value.`maxTokens`) +
-            FfiConverterFloat.allocationSize(value.`temperature`)
+            FfiConverterFloat.allocationSize(value.`temperature`) +
+            FfiConverterOptionalString.allocationSize(value.`jsonSchema`) +
+            FfiConverterSequenceTypeToolDefinition.allocationSize(value.`tools`)
     )
 
     override fun write(value: GenerationRequest, buf: ByteBuffer) {
             FfiConverterString.write(value.`prompt`, buf)
             FfiConverterUInt.write(value.`maxTokens`, buf)
             FfiConverterFloat.write(value.`temperature`, buf)
+            FfiConverterOptionalString.write(value.`jsonSchema`, buf)
+            FfiConverterSequenceTypeToolDefinition.write(value.`tools`, buf)
     }
 }
 
@@ -1760,6 +2220,12 @@ data class GenerationResponse (
     var `inferenceTimeMs`: kotlin.ULong
     , 
     var `mode`: kotlin.String
+    , 
+    var `toolCalls`: List<ToolCall>
+    , 
+    var `guardrailBlocked`: kotlin.Boolean
+    , 
+    var `guardrailWarnings`: List<kotlin.String>
     
 ){
     
@@ -1780,6 +2246,9 @@ public object FfiConverterTypeGenerationResponse: FfiConverterRustBuffer<Generat
             FfiConverterUInt.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterSequenceTypeToolCall.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -1787,7 +2256,10 @@ public object FfiConverterTypeGenerationResponse: FfiConverterRustBuffer<Generat
             FfiConverterString.allocationSize(value.`text`) +
             FfiConverterUInt.allocationSize(value.`tokensGenerated`) +
             FfiConverterULong.allocationSize(value.`inferenceTimeMs`) +
-            FfiConverterString.allocationSize(value.`mode`)
+            FfiConverterString.allocationSize(value.`mode`) +
+            FfiConverterSequenceTypeToolCall.allocationSize(value.`toolCalls`) +
+            FfiConverterBoolean.allocationSize(value.`guardrailBlocked`) +
+            FfiConverterSequenceString.allocationSize(value.`guardrailWarnings`)
     )
 
     override fun write(value: GenerationResponse, buf: ByteBuffer) {
@@ -1795,6 +2267,9 @@ public object FfiConverterTypeGenerationResponse: FfiConverterRustBuffer<Generat
             FfiConverterUInt.write(value.`tokensGenerated`, buf)
             FfiConverterULong.write(value.`inferenceTimeMs`, buf)
             FfiConverterString.write(value.`mode`, buf)
+            FfiConverterSequenceTypeToolCall.write(value.`toolCalls`, buf)
+            FfiConverterBoolean.write(value.`guardrailBlocked`, buf)
+            FfiConverterSequenceString.write(value.`guardrailWarnings`, buf)
     }
 }
 
@@ -1901,40 +2376,164 @@ public object FfiConverterTypeMemoryBankStatus: FfiConverterRustBuffer<MemoryBan
 
 
 
+data class ToolCall (
+    var `name`: kotlin.String
+    , 
+    /**
+     * A JSON string containing the arguments
+     */
+    var `arguments`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeToolCall: FfiConverterRustBuffer<ToolCall> {
+    override fun read(buf: ByteBuffer): ToolCall {
+        return ToolCall(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ToolCall) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`arguments`)
+    )
+
+    override fun write(value: ToolCall, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`arguments`, buf)
+    }
+}
+
+
+
+data class ToolDefinition (
+    var `name`: kotlin.String
+    , 
+    var `description`: kotlin.String
+    , 
+    /**
+     * A JSON Schema string defining the parameters
+     */
+    var `parametersSchema`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeToolDefinition: FfiConverterRustBuffer<ToolDefinition> {
+    override fun read(buf: ByteBuffer): ToolDefinition {
+        return ToolDefinition(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ToolDefinition) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterString.allocationSize(value.`parametersSchema`)
+    )
+
+    override fun write(value: ToolDefinition, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterString.write(value.`parametersSchema`, buf)
+    }
+}
+
+
+
+
+enum class AtheerBackendType {
+    
+    CPU,
+    METAL,
+    VULKAN,
+    NNAPI,
+    CORE_ML;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAtheerBackendType: FfiConverterRustBuffer<AtheerBackendType> {
+    override fun read(buf: ByteBuffer) = try {
+        AtheerBackendType.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: AtheerBackendType) = 4UL
+
+    override fun write(value: AtheerBackendType, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 
 
 sealed class AtheerException: kotlin.Exception() {
     
     class ModelLoadFailed(
         
-        val `message`: kotlin.String
+        val `msg`: kotlin.String
         ) : AtheerException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "msg=${ `msg` }"
     }
     
     class TokenizerLoadFailed(
         
-        val `message`: kotlin.String
+        val `msg`: kotlin.String
         ) : AtheerException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "msg=${ `msg` }"
     }
     
     class GenerationFailed(
         
-        val `message`: kotlin.String
+        val `msg`: kotlin.String
         ) : AtheerException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "msg=${ `msg` }"
     }
     
     class InvalidParameters(
         
-        val `message`: kotlin.String
+        val `msg`: kotlin.String
         ) : AtheerException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "msg=${ `msg` }"
     }
     
     class NotInitialized(
@@ -1949,6 +2548,14 @@ sealed class AtheerException: kotlin.Exception() {
         ) : AtheerException() {
         override val message
             get() = "v1=${ v1 }"
+    }
+    
+    class ModelDecryptionFailed(
+        
+        val `msg`: kotlin.String
+        ) : AtheerException() {
+        override val message
+            get() = "msg=${ `msg` }"
     }
     
 
@@ -1986,6 +2593,9 @@ public object FfiConverterTypeAtheerError : FfiConverterRustBuffer<AtheerExcepti
             6 -> AtheerException.InvalidMode(
                 FfiConverterString.read(buf),
                 )
+            7 -> AtheerException.ModelDecryptionFailed(
+                FfiConverterString.read(buf),
+                )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -1995,22 +2605,22 @@ public object FfiConverterTypeAtheerError : FfiConverterRustBuffer<AtheerExcepti
             is AtheerException.ModelLoadFailed -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`msg`)
             )
             is AtheerException.TokenizerLoadFailed -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`msg`)
             )
             is AtheerException.GenerationFailed -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`msg`)
             )
             is AtheerException.InvalidParameters -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`msg`)
             )
             is AtheerException.NotInitialized -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
@@ -2021,6 +2631,11 @@ public object FfiConverterTypeAtheerError : FfiConverterRustBuffer<AtheerExcepti
                 4UL
                 + FfiConverterString.allocationSize(value.v1)
             )
+            is AtheerException.ModelDecryptionFailed -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`msg`)
+            )
         }
     }
 
@@ -2028,22 +2643,22 @@ public object FfiConverterTypeAtheerError : FfiConverterRustBuffer<AtheerExcepti
         when(value) {
             is AtheerException.ModelLoadFailed -> {
                 buf.putInt(1)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`msg`, buf)
                 Unit
             }
             is AtheerException.TokenizerLoadFailed -> {
                 buf.putInt(2)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`msg`, buf)
                 Unit
             }
             is AtheerException.GenerationFailed -> {
                 buf.putInt(3)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`msg`, buf)
                 Unit
             }
             is AtheerException.InvalidParameters -> {
                 buf.putInt(4)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`msg`, buf)
                 Unit
             }
             is AtheerException.NotInitialized -> {
@@ -2055,10 +2670,51 @@ public object FfiConverterTypeAtheerError : FfiConverterRustBuffer<AtheerExcepti
                 FfiConverterString.write(value.v1, buf)
                 Unit
             }
+            is AtheerException.ModelDecryptionFailed -> {
+                buf.putInt(7)
+                FfiConverterString.write(value.`msg`, buf)
+                Unit
+            }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 
 }
+
+
+
+
+enum class AtheerGuardrailLevel {
+    
+    NONE,
+    BASIC,
+    BALANCED,
+    STRICT;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAtheerGuardrailLevel: FfiConverterRustBuffer<AtheerGuardrailLevel> {
+    override fun read(buf: ByteBuffer) = try {
+        AtheerGuardrailLevel.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: AtheerGuardrailLevel) = 4UL
+
+    override fun write(value: AtheerGuardrailLevel, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
 
 
 
@@ -2089,6 +2745,41 @@ public object FfiConverterTypeAtheerInferenceMode: FfiConverterRustBuffer<Atheer
     override fun allocationSize(value: AtheerInferenceMode) = 4UL
 
     override fun write(value: AtheerInferenceMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class AtheerPrivacyMode {
+    
+    NORMAL,
+    EPHEMERAL,
+    AUDITED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAtheerPrivacyMode: FfiConverterRustBuffer<AtheerPrivacyMode> {
+    override fun read(buf: ByteBuffer) = try {
+        AtheerPrivacyMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: AtheerPrivacyMode) = 4UL
+
+    override fun write(value: AtheerPrivacyMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -2137,6 +2828,70 @@ public object FfiConverterTypeAtheerThermalState: FfiConverterRustBuffer<AtheerT
 /**
  * @suppress
  */
+public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
+    override fun read(buf: ByteBuffer): kotlin.UInt? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUInt.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UInt?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUInt.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UInt?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUInt.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
     override fun read(buf: ByteBuffer): kotlin.String? {
         if (buf.get().toInt() == 0) {
@@ -2162,4 +2917,250 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         }
     }
 }
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteArray?> {
+    override fun read(buf: ByteBuffer): kotlin.ByteArray? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterByteArray.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ByteArray?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterByteArray.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ByteArray?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterByteArray.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeModelCredential: FfiConverterRustBuffer<ModelCredential?> {
+    override fun read(buf: ByteBuffer): ModelCredential? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeModelCredential.read(buf)
+    }
+
+    override fun allocationSize(value: ModelCredential?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeModelCredential.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ModelCredential?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeModelCredential.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAtheerBackendType: FfiConverterRustBuffer<AtheerBackendType?> {
+    override fun read(buf: ByteBuffer): AtheerBackendType? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAtheerBackendType.read(buf)
+    }
+
+    override fun allocationSize(value: AtheerBackendType?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAtheerBackendType.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AtheerBackendType?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAtheerBackendType.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAtheerGuardrailLevel: FfiConverterRustBuffer<AtheerGuardrailLevel?> {
+    override fun read(buf: ByteBuffer): AtheerGuardrailLevel? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAtheerGuardrailLevel.read(buf)
+    }
+
+    override fun allocationSize(value: AtheerGuardrailLevel?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAtheerGuardrailLevel.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AtheerGuardrailLevel?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAtheerGuardrailLevel.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAtheerPrivacyMode: FfiConverterRustBuffer<AtheerPrivacyMode?> {
+    override fun read(buf: ByteBuffer): AtheerPrivacyMode? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAtheerPrivacyMode.read(buf)
+    }
+
+    override fun allocationSize(value: AtheerPrivacyMode?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAtheerPrivacyMode.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AtheerPrivacyMode?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAtheerPrivacyMode.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeToolCall: FfiConverterRustBuffer<List<ToolCall>> {
+    override fun read(buf: ByteBuffer): List<ToolCall> {
+        val len = buf.getInt()
+        return List<ToolCall>(len) {
+            FfiConverterTypeToolCall.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ToolCall>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeToolCall.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ToolCall>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeToolCall.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeToolDefinition: FfiConverterRustBuffer<List<ToolDefinition>> {
+    override fun read(buf: ByteBuffer): List<ToolDefinition> {
+        val len = buf.getInt()
+        return List<ToolDefinition>(len) {
+            FfiConverterTypeToolDefinition.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ToolDefinition>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeToolDefinition.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ToolDefinition>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeToolDefinition.write(it, buf)
+        }
+    }
+}
+
+
 

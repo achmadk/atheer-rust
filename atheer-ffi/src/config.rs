@@ -9,6 +9,10 @@ pub struct AtheerConfig {
     pub model_id: Option<String>,
     pub draft_model_path: Option<String>,
     pub adaptive: bool,
+    /// Effective context-length cap in tokens. `None` applies the mobile
+    /// RAM-policy default (8192); `Some(0)` means uncapped (the model's
+    /// GGUF-declared, loader-supported context); `Some(n)` caps at n.
+    pub max_context_len: Option<u32>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub quantization: String,
@@ -84,6 +88,7 @@ impl Default for AtheerConfig {
             model_id: None,
             draft_model_path: None,
             adaptive: true,
+            max_context_len: None,
             max_tokens: 512,
             temperature: 0.7,
             quantization: "q4_k_m".to_string(),

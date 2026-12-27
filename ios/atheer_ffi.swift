@@ -39,6 +39,52 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -503,7 +549,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -519,13 +569,32 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
         let len = Int32(value.utf8.count)
         writeInt(&buf, len)
         writeBytes(&buf, value.utf8)
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterData: FfiConverterRustBuffer {
+    typealias SwiftType = Data
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        let len: Int32 = try readInt(&buf)
+        return Data(try readBytes(&buf, count: Int(len)))
+    }
+
+    public static func write(_ value: Data, into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        writeBytes(&buf, value)
     }
 }
 
@@ -540,13 +609,46 @@ public protocol AtheerEngineProtocol: AnyObject, Sendable {
     
     func generateSync(request: GenerationRequest) throws  -> GenerationResponse
     
+    /**
+     * Check if a valid checkpoint exists and can be restored.
+     * Used by mobile apps to decide whether to show a cold-start screen.
+     */
+    func hasCheckpoint()  -> Bool
+    
     func initialize() throws 
     
     func isInitialized()  -> Bool
     
     func loadDraft(path: String) throws 
     
+    /**
+     * Save a full KV cache checkpoint to disk on app background.
+     * Best-effort: logs errors, never panics.
+     */
+    func onBackground() 
+    
+    /**
+     * Restore KV cache from the latest checkpoint on app foreground.
+     * Returns `true` if a valid checkpoint was restored.
+     */
+    func onForeground()  -> Bool
+    
+    /**
+     * Respond to low-memory pressure by saving an LZ4-compressed L3 snapshot
+     * and optionally clearing GPU-side KV cache.
+     * Best-effort: never panics, never clears cache if save failed.
+     */
+    func onLowMemory() 
+    
+    /**
+     * Flush any pending checkpoint on app termination.
+     * Best-effort: never panics.
+     */
+    func onTerminate() 
+    
     func pollStreamToken()  -> String?
+    
+    func reloadGuardrailPatterns() throws 
     
     func setMode(mode: AtheerInferenceMode) throws 
     
@@ -599,8 +701,9 @@ open class AtheerEngine: AtheerEngineProtocol, @unchecked Sendable {
 public convenience init(config: AtheerConfig) {
     let handle =
         try! rustCall() {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_constructor_atheerengine_new(
-        FfiConverterTypeAtheerConfig_lower(config),$0
+        FfiConverterTypeAtheerConfig_lower(config),uniffiCallStatus
     )
 }
     self.init(unsafeFromHandle: handle)
@@ -620,87 +723,169 @@ public convenience init(config: AtheerConfig) {
     
 open func crashLogPath() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_crash_log_path(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
 open func generateStream(request: GenerationRequest)throws   {try rustCallWithError(FfiConverterTypeAtheerError_lift) {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_generate_stream(
             self.uniffiCloneHandle(),
-        FfiConverterTypeGenerationRequest_lower(request),$0
+        FfiConverterTypeGenerationRequest_lower(request),uniffiCallStatus
     )
 }
 }
     
 open func generateSync(request: GenerationRequest)throws  -> GenerationResponse  {
     return try  FfiConverterTypeGenerationResponse_lift(try rustCallWithError(FfiConverterTypeAtheerError_lift) {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_generate_sync(
             self.uniffiCloneHandle(),
-        FfiConverterTypeGenerationRequest_lower(request),$0
+        FfiConverterTypeGenerationRequest_lower(request),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Check if a valid checkpoint exists and can be restored.
+     * Used by mobile apps to decide whether to show a cold-start screen.
+     */
+open func hasCheckpoint() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_atheer_ffi_fn_method_atheerengine_has_checkpoint(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
 open func initialize()throws   {try rustCallWithError(FfiConverterTypeAtheerError_lift) {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_initialize(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
     
 open func isInitialized() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_is_initialized(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
 open func loadDraft(path: String)throws   {try rustCallWithError(FfiConverterTypeAtheerError_lift) {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_load_draft(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(path),$0
+        FfiConverterString.lower(path),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Save a full KV cache checkpoint to disk on app background.
+     * Best-effort: logs errors, never panics.
+     */
+open func onBackground()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_atheer_ffi_fn_method_atheerengine_on_background(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Restore KV cache from the latest checkpoint on app foreground.
+     * Returns `true` if a valid checkpoint was restored.
+     */
+open func onForeground() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_atheer_ffi_fn_method_atheerengine_on_foreground(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Respond to low-memory pressure by saving an LZ4-compressed L3 snapshot
+     * and optionally clearing GPU-side KV cache.
+     * Best-effort: never panics, never clears cache if save failed.
+     */
+open func onLowMemory()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_atheer_ffi_fn_method_atheerengine_on_low_memory(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Flush any pending checkpoint on app termination.
+     * Best-effort: never panics.
+     */
+open func onTerminate()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_atheer_ffi_fn_method_atheerengine_on_terminate(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
     
 open func pollStreamToken() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_poll_stream_token(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
+open func reloadGuardrailPatterns()throws   {try rustCallWithError(FfiConverterTypeAtheerError_lift) {
+        uniffiCallStatus in
+    uniffi_atheer_ffi_fn_method_atheerengine_reload_guardrail_patterns(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
 open func setMode(mode: AtheerInferenceMode)throws   {try rustCallWithError(FfiConverterTypeAtheerError_lift) {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_set_mode(
             self.uniffiCloneHandle(),
-        FfiConverterTypeAtheerInferenceMode_lower(mode),$0
+        FfiConverterTypeAtheerInferenceMode_lower(mode),uniffiCallStatus
     )
 }
 }
     
 open func status() -> EngineStatus  {
     return try!  FfiConverterTypeEngineStatus_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_status(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
 open func streamDone() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_stream_done(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
     
 open func unloadDraft()throws   {try rustCallWithError(FfiConverterTypeAtheerError_lift) {
+        uniffiCallStatus in
     uniffi_atheer_ffi_fn_method_atheerengine_unload_draft(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -755,29 +940,239 @@ public func FfiConverterTypeAtheerEngine_lower(_ value: AtheerEngine) -> UInt64 
 
 public struct AtheerConfig: Equatable, Hashable {
     public var modelPath: String?
+    public var tokenizerPath: String?
     public var modelId: String?
     public var draftModelPath: String?
     public var adaptive: Bool
+    /**
+     * Effective context-length cap in tokens. `None` applies the mobile
+     * RAM-policy default (8192); `Some(0)` means uncapped (the model's
+     * GGUF-declared, loader-supported context); `Some(n)` caps at n.
+     */
+    public var maxContextLen: UInt32?
     public var maxTokens: UInt32
     public var temperature: Float
     public var quantization: String
     public var adaptiveHandoff: Bool
     public var memoryBankSizeMb: UInt32
     public var standbyDraftPath: String?
+    public var backendType: AtheerBackendType?
+    public var coremlModelPath: String?
+    /**
+     * Directory for KV cache checkpoint files. When set, enables checkpoint persistence.
+     */
+    public var checkpointDir: String?
+    /**
+     * Maximum number of checkpoint generations to retain (default: 3).
+     */
+    public var maxCheckpoints: UInt32
+    /**
+     * Checkpoint TTL in hours (0 = no TTL-based expiry).
+     */
+    public var checkpointTtlHours: UInt32
+    /**
+     * Enable checkpoint save on app background.
+     */
+    public var checkpointOnBackground: Bool
+    /**
+     * Enable KV cache restore on app foreground.
+     */
+    public var restoreOnForeground: Bool
+    /**
+     * Enable LZ4-compressed checkpoint on low memory.
+     */
+    public var checkpointOnLowMemory: Bool
+    /**
+     * Enable final checkpoint on app terminate.
+     */
+    public var checkpointOnTerminate: Bool
+    /**
+     * Clear GPU-side KV cache after low-memory checkpoint.
+     */
+    public var clearOnLowMemory: Bool
+    /**
+     * 32-byte AES-256 key for cache/checkpoint encryption.
+     * When set alongside `checkpoint_dir`, enables encrypted L3 persistence.
+     * If `checkpoint_dir` is set but this is `None`, an ephemeral key is
+     * generated per session (cache is still encrypted but unrecoverable
+     * after process exit — same security level for V1).
+     */
+    public var cacheEncryptionKey: Data?
+    public var modelCredential: ModelCredential?
+    /**
+     * Runtime privacy mode. When set to `Ephemeral`, the engine skips crash
+     * report writes, L3 cache persistence, and suppresses tracing output.
+     * When set to `Audited`, additional decision-point logging is enabled.
+     * Default (`None`) means normal operation with no restrictions.
+     */
+    public var privacyMode: AtheerPrivacyMode?
+    /**
+     * Raw Ed25519 public key bytes (32 bytes) for model signature verification.
+     * When set, `SecurityAudit.enable_signature_verify` is enabled and the
+     * engine verifies the model file against a `.gguf.sig` detached signature
+     * before loading.
+     */
+    public var modelSignaturePublicKey: Data?
+    /**
+     * Expected SHA-256 hash of the model file, hex-encoded (64 hex chars).
+     * When set, the engine verifies the model file hash before loading.
+     * Computed via streaming SHA-256 at load time.
+     */
+    public var modelExpectedSha256: String?
+    /**
+     * Guardrail detection level. Default (`None`) means disabled.
+     */
+    public var guardrailLevel: AtheerGuardrailLevel?
+    /**
+     * Path to a sidecar JSON pattern file for guardrail detection.
+     */
+    public var guardrailPatternsPath: String?
+    /**
+     * Additional custom patterns appended to the guardrail pattern set.
+     */
+    public var guardrailCustomPatterns: [String]
+    /**
+     * GPU fence timeout in milliseconds. When set, GPU dispatches that exceed
+     * this duration are treated as hung and trigger a crash/fallback.
+     * Default (None) means no timeout enforcement.
+     */
+    public var gpuFenceTimeoutMs: UInt64?
+    /**
+     * Enable GPU execution sandbox via Android IsolatedService.
+     * Default true on Android, false on other platforms.
+     */
+    public var sandboxEnabled: Bool
+    /**
+     * Maximum worker process crashes before permanent CPU fallback (default: 3).
+     */
+    public var maxWorkerCrashes: UInt32
+    /**
+     * Sliding window in seconds for crash counting (default: 300).
+     */
+    public var workerRestartWindowSecs: UInt64
+    /**
+     * Number of KV pages to accumulate before sending as a single batch (default: 8).
+     */
+    public var kvPageBatchSize: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(modelPath: String?, modelId: String?, draftModelPath: String?, adaptive: Bool, maxTokens: UInt32, temperature: Float, quantization: String, adaptiveHandoff: Bool, memoryBankSizeMb: UInt32, standbyDraftPath: String?) {
+    public init(modelPath: String?, tokenizerPath: String?, modelId: String?, draftModelPath: String?, adaptive: Bool, 
+        /**
+         * Effective context-length cap in tokens. `None` applies the mobile
+         * RAM-policy default (8192); `Some(0)` means uncapped (the model's
+         * GGUF-declared, loader-supported context); `Some(n)` caps at n.
+         */maxContextLen: UInt32?, maxTokens: UInt32, temperature: Float, quantization: String, adaptiveHandoff: Bool, memoryBankSizeMb: UInt32, standbyDraftPath: String?, backendType: AtheerBackendType?, coremlModelPath: String?, 
+        /**
+         * Directory for KV cache checkpoint files. When set, enables checkpoint persistence.
+         */checkpointDir: String?, 
+        /**
+         * Maximum number of checkpoint generations to retain (default: 3).
+         */maxCheckpoints: UInt32, 
+        /**
+         * Checkpoint TTL in hours (0 = no TTL-based expiry).
+         */checkpointTtlHours: UInt32, 
+        /**
+         * Enable checkpoint save on app background.
+         */checkpointOnBackground: Bool, 
+        /**
+         * Enable KV cache restore on app foreground.
+         */restoreOnForeground: Bool, 
+        /**
+         * Enable LZ4-compressed checkpoint on low memory.
+         */checkpointOnLowMemory: Bool, 
+        /**
+         * Enable final checkpoint on app terminate.
+         */checkpointOnTerminate: Bool, 
+        /**
+         * Clear GPU-side KV cache after low-memory checkpoint.
+         */clearOnLowMemory: Bool, 
+        /**
+         * 32-byte AES-256 key for cache/checkpoint encryption.
+         * When set alongside `checkpoint_dir`, enables encrypted L3 persistence.
+         * If `checkpoint_dir` is set but this is `None`, an ephemeral key is
+         * generated per session (cache is still encrypted but unrecoverable
+         * after process exit — same security level for V1).
+         */cacheEncryptionKey: Data?, modelCredential: ModelCredential?, 
+        /**
+         * Runtime privacy mode. When set to `Ephemeral`, the engine skips crash
+         * report writes, L3 cache persistence, and suppresses tracing output.
+         * When set to `Audited`, additional decision-point logging is enabled.
+         * Default (`None`) means normal operation with no restrictions.
+         */privacyMode: AtheerPrivacyMode?, 
+        /**
+         * Raw Ed25519 public key bytes (32 bytes) for model signature verification.
+         * When set, `SecurityAudit.enable_signature_verify` is enabled and the
+         * engine verifies the model file against a `.gguf.sig` detached signature
+         * before loading.
+         */modelSignaturePublicKey: Data?, 
+        /**
+         * Expected SHA-256 hash of the model file, hex-encoded (64 hex chars).
+         * When set, the engine verifies the model file hash before loading.
+         * Computed via streaming SHA-256 at load time.
+         */modelExpectedSha256: String?, 
+        /**
+         * Guardrail detection level. Default (`None`) means disabled.
+         */guardrailLevel: AtheerGuardrailLevel?, 
+        /**
+         * Path to a sidecar JSON pattern file for guardrail detection.
+         */guardrailPatternsPath: String?, 
+        /**
+         * Additional custom patterns appended to the guardrail pattern set.
+         */guardrailCustomPatterns: [String], 
+        /**
+         * GPU fence timeout in milliseconds. When set, GPU dispatches that exceed
+         * this duration are treated as hung and trigger a crash/fallback.
+         * Default (None) means no timeout enforcement.
+         */gpuFenceTimeoutMs: UInt64?, 
+        /**
+         * Enable GPU execution sandbox via Android IsolatedService.
+         * Default true on Android, false on other platforms.
+         */sandboxEnabled: Bool, 
+        /**
+         * Maximum worker process crashes before permanent CPU fallback (default: 3).
+         */maxWorkerCrashes: UInt32, 
+        /**
+         * Sliding window in seconds for crash counting (default: 300).
+         */workerRestartWindowSecs: UInt64, 
+        /**
+         * Number of KV pages to accumulate before sending as a single batch (default: 8).
+         */kvPageBatchSize: UInt32) {
         self.modelPath = modelPath
+        self.tokenizerPath = tokenizerPath
         self.modelId = modelId
         self.draftModelPath = draftModelPath
         self.adaptive = adaptive
+        self.maxContextLen = maxContextLen
         self.maxTokens = maxTokens
         self.temperature = temperature
         self.quantization = quantization
         self.adaptiveHandoff = adaptiveHandoff
         self.memoryBankSizeMb = memoryBankSizeMb
         self.standbyDraftPath = standbyDraftPath
+        self.backendType = backendType
+        self.coremlModelPath = coremlModelPath
+        self.checkpointDir = checkpointDir
+        self.maxCheckpoints = maxCheckpoints
+        self.checkpointTtlHours = checkpointTtlHours
+        self.checkpointOnBackground = checkpointOnBackground
+        self.restoreOnForeground = restoreOnForeground
+        self.checkpointOnLowMemory = checkpointOnLowMemory
+        self.checkpointOnTerminate = checkpointOnTerminate
+        self.clearOnLowMemory = clearOnLowMemory
+        self.cacheEncryptionKey = cacheEncryptionKey
+        self.modelCredential = modelCredential
+        self.privacyMode = privacyMode
+        self.modelSignaturePublicKey = modelSignaturePublicKey
+        self.modelExpectedSha256 = modelExpectedSha256
+        self.guardrailLevel = guardrailLevel
+        self.guardrailPatternsPath = guardrailPatternsPath
+        self.guardrailCustomPatterns = guardrailCustomPatterns
+        self.gpuFenceTimeoutMs = gpuFenceTimeoutMs
+        self.sandboxEnabled = sandboxEnabled
+        self.maxWorkerCrashes = maxWorkerCrashes
+        self.workerRestartWindowSecs = workerRestartWindowSecs
+        self.kvPageBatchSize = kvPageBatchSize
     }
 
     
@@ -797,29 +1192,79 @@ public struct FfiConverterTypeAtheerConfig: FfiConverterRustBuffer {
         return
             try AtheerConfig(
                 modelPath: FfiConverterOptionString.read(from: &buf), 
+                tokenizerPath: FfiConverterOptionString.read(from: &buf), 
                 modelId: FfiConverterOptionString.read(from: &buf), 
                 draftModelPath: FfiConverterOptionString.read(from: &buf), 
                 adaptive: FfiConverterBool.read(from: &buf), 
+                maxContextLen: FfiConverterOptionUInt32.read(from: &buf), 
                 maxTokens: FfiConverterUInt32.read(from: &buf), 
                 temperature: FfiConverterFloat.read(from: &buf), 
                 quantization: FfiConverterString.read(from: &buf), 
                 adaptiveHandoff: FfiConverterBool.read(from: &buf), 
                 memoryBankSizeMb: FfiConverterUInt32.read(from: &buf), 
-                standbyDraftPath: FfiConverterOptionString.read(from: &buf)
+                standbyDraftPath: FfiConverterOptionString.read(from: &buf), 
+                backendType: FfiConverterOptionTypeAtheerBackendType.read(from: &buf), 
+                coremlModelPath: FfiConverterOptionString.read(from: &buf), 
+                checkpointDir: FfiConverterOptionString.read(from: &buf), 
+                maxCheckpoints: FfiConverterUInt32.read(from: &buf), 
+                checkpointTtlHours: FfiConverterUInt32.read(from: &buf), 
+                checkpointOnBackground: FfiConverterBool.read(from: &buf), 
+                restoreOnForeground: FfiConverterBool.read(from: &buf), 
+                checkpointOnLowMemory: FfiConverterBool.read(from: &buf), 
+                checkpointOnTerminate: FfiConverterBool.read(from: &buf), 
+                clearOnLowMemory: FfiConverterBool.read(from: &buf), 
+                cacheEncryptionKey: FfiConverterOptionData.read(from: &buf), 
+                modelCredential: FfiConverterOptionTypeModelCredential.read(from: &buf), 
+                privacyMode: FfiConverterOptionTypeAtheerPrivacyMode.read(from: &buf), 
+                modelSignaturePublicKey: FfiConverterOptionData.read(from: &buf), 
+                modelExpectedSha256: FfiConverterOptionString.read(from: &buf), 
+                guardrailLevel: FfiConverterOptionTypeAtheerGuardrailLevel.read(from: &buf), 
+                guardrailPatternsPath: FfiConverterOptionString.read(from: &buf), 
+                guardrailCustomPatterns: FfiConverterSequenceString.read(from: &buf), 
+                gpuFenceTimeoutMs: FfiConverterOptionUInt64.read(from: &buf), 
+                sandboxEnabled: FfiConverterBool.read(from: &buf), 
+                maxWorkerCrashes: FfiConverterUInt32.read(from: &buf), 
+                workerRestartWindowSecs: FfiConverterUInt64.read(from: &buf), 
+                kvPageBatchSize: FfiConverterUInt32.read(from: &buf)
         )
     }
 
     public static func write(_ value: AtheerConfig, into buf: inout [UInt8]) {
         FfiConverterOptionString.write(value.modelPath, into: &buf)
+        FfiConverterOptionString.write(value.tokenizerPath, into: &buf)
         FfiConverterOptionString.write(value.modelId, into: &buf)
         FfiConverterOptionString.write(value.draftModelPath, into: &buf)
         FfiConverterBool.write(value.adaptive, into: &buf)
+        FfiConverterOptionUInt32.write(value.maxContextLen, into: &buf)
         FfiConverterUInt32.write(value.maxTokens, into: &buf)
         FfiConverterFloat.write(value.temperature, into: &buf)
         FfiConverterString.write(value.quantization, into: &buf)
         FfiConverterBool.write(value.adaptiveHandoff, into: &buf)
         FfiConverterUInt32.write(value.memoryBankSizeMb, into: &buf)
         FfiConverterOptionString.write(value.standbyDraftPath, into: &buf)
+        FfiConverterOptionTypeAtheerBackendType.write(value.backendType, into: &buf)
+        FfiConverterOptionString.write(value.coremlModelPath, into: &buf)
+        FfiConverterOptionString.write(value.checkpointDir, into: &buf)
+        FfiConverterUInt32.write(value.maxCheckpoints, into: &buf)
+        FfiConverterUInt32.write(value.checkpointTtlHours, into: &buf)
+        FfiConverterBool.write(value.checkpointOnBackground, into: &buf)
+        FfiConverterBool.write(value.restoreOnForeground, into: &buf)
+        FfiConverterBool.write(value.checkpointOnLowMemory, into: &buf)
+        FfiConverterBool.write(value.checkpointOnTerminate, into: &buf)
+        FfiConverterBool.write(value.clearOnLowMemory, into: &buf)
+        FfiConverterOptionData.write(value.cacheEncryptionKey, into: &buf)
+        FfiConverterOptionTypeModelCredential.write(value.modelCredential, into: &buf)
+        FfiConverterOptionTypeAtheerPrivacyMode.write(value.privacyMode, into: &buf)
+        FfiConverterOptionData.write(value.modelSignaturePublicKey, into: &buf)
+        FfiConverterOptionString.write(value.modelExpectedSha256, into: &buf)
+        FfiConverterOptionTypeAtheerGuardrailLevel.write(value.guardrailLevel, into: &buf)
+        FfiConverterOptionString.write(value.guardrailPatternsPath, into: &buf)
+        FfiConverterSequenceString.write(value.guardrailCustomPatterns, into: &buf)
+        FfiConverterOptionUInt64.write(value.gpuFenceTimeoutMs, into: &buf)
+        FfiConverterBool.write(value.sandboxEnabled, into: &buf)
+        FfiConverterUInt32.write(value.maxWorkerCrashes, into: &buf)
+        FfiConverterUInt64.write(value.workerRestartWindowSecs, into: &buf)
+        FfiConverterUInt32.write(value.kvPageBatchSize, into: &buf)
     }
 }
 
@@ -909,13 +1354,17 @@ public struct GenerationRequest: Equatable, Hashable {
     public var prompt: String
     public var maxTokens: UInt32
     public var temperature: Float
+    public var jsonSchema: String?
+    public var tools: [ToolDefinition]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(prompt: String, maxTokens: UInt32, temperature: Float) {
+    public init(prompt: String, maxTokens: UInt32, temperature: Float, jsonSchema: String?, tools: [ToolDefinition]) {
         self.prompt = prompt
         self.maxTokens = maxTokens
         self.temperature = temperature
+        self.jsonSchema = jsonSchema
+        self.tools = tools
     }
 
     
@@ -936,7 +1385,9 @@ public struct FfiConverterTypeGenerationRequest: FfiConverterRustBuffer {
             try GenerationRequest(
                 prompt: FfiConverterString.read(from: &buf), 
                 maxTokens: FfiConverterUInt32.read(from: &buf), 
-                temperature: FfiConverterFloat.read(from: &buf)
+                temperature: FfiConverterFloat.read(from: &buf), 
+                jsonSchema: FfiConverterOptionString.read(from: &buf), 
+                tools: FfiConverterSequenceTypeToolDefinition.read(from: &buf)
         )
     }
 
@@ -944,6 +1395,8 @@ public struct FfiConverterTypeGenerationRequest: FfiConverterRustBuffer {
         FfiConverterString.write(value.prompt, into: &buf)
         FfiConverterUInt32.write(value.maxTokens, into: &buf)
         FfiConverterFloat.write(value.temperature, into: &buf)
+        FfiConverterOptionString.write(value.jsonSchema, into: &buf)
+        FfiConverterSequenceTypeToolDefinition.write(value.tools, into: &buf)
     }
 }
 
@@ -968,14 +1421,20 @@ public struct GenerationResponse: Equatable, Hashable {
     public var tokensGenerated: UInt32
     public var inferenceTimeMs: UInt64
     public var mode: String
+    public var toolCalls: [ToolCall]
+    public var guardrailBlocked: Bool
+    public var guardrailWarnings: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(text: String, tokensGenerated: UInt32, inferenceTimeMs: UInt64, mode: String) {
+    public init(text: String, tokensGenerated: UInt32, inferenceTimeMs: UInt64, mode: String, toolCalls: [ToolCall], guardrailBlocked: Bool, guardrailWarnings: [String]) {
         self.text = text
         self.tokensGenerated = tokensGenerated
         self.inferenceTimeMs = inferenceTimeMs
         self.mode = mode
+        self.toolCalls = toolCalls
+        self.guardrailBlocked = guardrailBlocked
+        self.guardrailWarnings = guardrailWarnings
     }
 
     
@@ -997,7 +1456,10 @@ public struct FfiConverterTypeGenerationResponse: FfiConverterRustBuffer {
                 text: FfiConverterString.read(from: &buf), 
                 tokensGenerated: FfiConverterUInt32.read(from: &buf), 
                 inferenceTimeMs: FfiConverterUInt64.read(from: &buf), 
-                mode: FfiConverterString.read(from: &buf)
+                mode: FfiConverterString.read(from: &buf), 
+                toolCalls: FfiConverterSequenceTypeToolCall.read(from: &buf), 
+                guardrailBlocked: FfiConverterBool.read(from: &buf), 
+                guardrailWarnings: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
@@ -1006,6 +1468,9 @@ public struct FfiConverterTypeGenerationResponse: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.tokensGenerated, into: &buf)
         FfiConverterUInt64.write(value.inferenceTimeMs, into: &buf)
         FfiConverterString.write(value.mode, into: &buf)
+        FfiConverterSequenceTypeToolCall.write(value.toolCalls, into: &buf)
+        FfiConverterBool.write(value.guardrailBlocked, into: &buf)
+        FfiConverterSequenceString.write(value.guardrailWarnings, into: &buf)
     }
 }
 
@@ -1153,20 +1618,234 @@ public func FfiConverterTypeMemoryBankStatus_lower(_ value: MemoryBankStatus) ->
 }
 
 
-public enum AtheerError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+public struct ToolCall: Equatable, Hashable {
+    public var name: String
+    /**
+     * A JSON string containing the arguments
+     */
+    public var arguments: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, 
+        /**
+         * A JSON string containing the arguments
+         */arguments: String) {
+        self.name = name
+        self.arguments = arguments
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ToolCall: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeToolCall: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ToolCall {
+        return
+            try ToolCall(
+                name: FfiConverterString.read(from: &buf), 
+                arguments: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ToolCall, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.arguments, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeToolCall_lift(_ buf: RustBuffer) throws -> ToolCall {
+    return try FfiConverterTypeToolCall.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeToolCall_lower(_ value: ToolCall) -> RustBuffer {
+    return FfiConverterTypeToolCall.lower(value)
+}
+
+
+public struct ToolDefinition: Equatable, Hashable {
+    public var name: String
+    public var description: String
+    /**
+     * A JSON Schema string defining the parameters
+     */
+    public var parametersSchema: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, description: String, 
+        /**
+         * A JSON Schema string defining the parameters
+         */parametersSchema: String) {
+        self.name = name
+        self.description = description
+        self.parametersSchema = parametersSchema
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ToolDefinition: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeToolDefinition: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ToolDefinition {
+        return
+            try ToolDefinition(
+                name: FfiConverterString.read(from: &buf), 
+                description: FfiConverterString.read(from: &buf), 
+                parametersSchema: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ToolDefinition, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.description, into: &buf)
+        FfiConverterString.write(value.parametersSchema, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeToolDefinition_lift(_ buf: RustBuffer) throws -> ToolDefinition {
+    return try FfiConverterTypeToolDefinition.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeToolDefinition_lower(_ value: ToolDefinition) -> RustBuffer {
+    return FfiConverterTypeToolDefinition.lower(value)
+}
+
+
+
+public enum AtheerBackendType: Equatable, Hashable {
+    
+    case cpu
+    case metal
+    case vulkan
+    case nnapi
+    case coreMl
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AtheerBackendType: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAtheerBackendType: FfiConverterRustBuffer {
+    typealias SwiftType = AtheerBackendType
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AtheerBackendType {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .cpu
+        
+        case 2: return .metal
+        
+        case 3: return .vulkan
+        
+        case 4: return .nnapi
+        
+        case 5: return .coreMl
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AtheerBackendType, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .cpu:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .metal:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .vulkan:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .nnapi:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .coreMl:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAtheerBackendType_lift(_ buf: RustBuffer) throws -> AtheerBackendType {
+    return try FfiConverterTypeAtheerBackendType.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAtheerBackendType_lower(_ value: AtheerBackendType) -> RustBuffer {
+    return FfiConverterTypeAtheerBackendType.lower(value)
+}
+
+
+
+public 
+enum AtheerError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
-    case ModelLoadFailed(message: String
+    case ModelLoadFailed(msg: String
     )
-    case TokenizerLoadFailed(message: String
+    case TokenizerLoadFailed(msg: String
     )
-    case GenerationFailed(message: String
+    case GenerationFailed(msg: String
     )
-    case InvalidParameters(message: String
+    case InvalidParameters(msg: String
     )
     case NotInitialized
     case InvalidMode(String
+    )
+    case ModelDecryptionFailed(msg: String
     )
 
     
@@ -1198,20 +1877,23 @@ public struct FfiConverterTypeAtheerError: FfiConverterRustBuffer {
 
         
         case 1: return .ModelLoadFailed(
-            message: try FfiConverterString.read(from: &buf)
+            msg: try FfiConverterString.read(from: &buf)
             )
         case 2: return .TokenizerLoadFailed(
-            message: try FfiConverterString.read(from: &buf)
+            msg: try FfiConverterString.read(from: &buf)
             )
         case 3: return .GenerationFailed(
-            message: try FfiConverterString.read(from: &buf)
+            msg: try FfiConverterString.read(from: &buf)
             )
         case 4: return .InvalidParameters(
-            message: try FfiConverterString.read(from: &buf)
+            msg: try FfiConverterString.read(from: &buf)
             )
         case 5: return .NotInitialized
         case 6: return .InvalidMode(
             try FfiConverterString.read(from: &buf)
+            )
+        case 7: return .ModelDecryptionFailed(
+            msg: try FfiConverterString.read(from: &buf)
             )
 
          default: throw UniffiInternalError.unexpectedEnumCase
@@ -1225,24 +1907,24 @@ public struct FfiConverterTypeAtheerError: FfiConverterRustBuffer {
 
         
         
-        case let .ModelLoadFailed(message):
+        case let .ModelLoadFailed(msg):
             writeInt(&buf, Int32(1))
-            FfiConverterString.write(message, into: &buf)
+            FfiConverterString.write(msg, into: &buf)
             
         
-        case let .TokenizerLoadFailed(message):
+        case let .TokenizerLoadFailed(msg):
             writeInt(&buf, Int32(2))
-            FfiConverterString.write(message, into: &buf)
+            FfiConverterString.write(msg, into: &buf)
             
         
-        case let .GenerationFailed(message):
+        case let .GenerationFailed(msg):
             writeInt(&buf, Int32(3))
-            FfiConverterString.write(message, into: &buf)
+            FfiConverterString.write(msg, into: &buf)
             
         
-        case let .InvalidParameters(message):
+        case let .InvalidParameters(msg):
             writeInt(&buf, Int32(4))
-            FfiConverterString.write(message, into: &buf)
+            FfiConverterString.write(msg, into: &buf)
             
         
         case .NotInitialized:
@@ -1252,6 +1934,11 @@ public struct FfiConverterTypeAtheerError: FfiConverterRustBuffer {
         case let .InvalidMode(v1):
             writeInt(&buf, Int32(6))
             FfiConverterString.write(v1, into: &buf)
+            
+        
+        case let .ModelDecryptionFailed(msg):
+            writeInt(&buf, Int32(7))
+            FfiConverterString.write(msg, into: &buf)
             
         }
     }
@@ -1272,8 +1959,87 @@ public func FfiConverterTypeAtheerError_lower(_ value: AtheerError) -> RustBuffe
     return FfiConverterTypeAtheerError.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+
+public enum AtheerGuardrailLevel: Equatable, Hashable {
+    
+    case none
+    case basic
+    case balanced
+    case strict
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AtheerGuardrailLevel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAtheerGuardrailLevel: FfiConverterRustBuffer {
+    typealias SwiftType = AtheerGuardrailLevel
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AtheerGuardrailLevel {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .none
+        
+        case 2: return .basic
+        
+        case 3: return .balanced
+        
+        case 4: return .strict
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AtheerGuardrailLevel, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .none:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .basic:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .balanced:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .strict:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAtheerGuardrailLevel_lift(_ buf: RustBuffer) throws -> AtheerGuardrailLevel {
+    return try FfiConverterTypeAtheerGuardrailLevel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAtheerGuardrailLevel_lower(_ value: AtheerGuardrailLevel) -> RustBuffer {
+    return FfiConverterTypeAtheerGuardrailLevel.lower(value)
+}
+
+
+
 
 public enum AtheerInferenceMode: Equatable, Hashable {
     
@@ -1346,8 +2112,80 @@ public func FfiConverterTypeAtheerInferenceMode_lower(_ value: AtheerInferenceMo
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+
+public enum AtheerPrivacyMode: Equatable, Hashable {
+    
+    case normal
+    case ephemeral
+    case audited
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AtheerPrivacyMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAtheerPrivacyMode: FfiConverterRustBuffer {
+    typealias SwiftType = AtheerPrivacyMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AtheerPrivacyMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .normal
+        
+        case 2: return .ephemeral
+        
+        case 3: return .audited
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AtheerPrivacyMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .normal:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .ephemeral:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .audited:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAtheerPrivacyMode_lift(_ buf: RustBuffer) throws -> AtheerPrivacyMode {
+    return try FfiConverterTypeAtheerPrivacyMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAtheerPrivacyMode_lower(_ value: AtheerPrivacyMode) -> RustBuffer {
+    return FfiConverterTypeAtheerPrivacyMode.lower(value)
+}
+
+
+
 
 public enum AtheerThermalState: Equatable, Hashable {
     
@@ -1430,6 +2268,54 @@ public func FfiConverterTypeAtheerThermalState_lower(_ value: AtheerThermalState
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -1451,6 +2337,201 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
+    typealias SwiftType = Data?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterData.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterData.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeModelCredential: FfiConverterRustBuffer {
+    typealias SwiftType = ModelCredential?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeModelCredential.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeModelCredential.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeAtheerBackendType: FfiConverterRustBuffer {
+    typealias SwiftType = AtheerBackendType?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAtheerBackendType.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAtheerBackendType.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeAtheerGuardrailLevel: FfiConverterRustBuffer {
+    typealias SwiftType = AtheerGuardrailLevel?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAtheerGuardrailLevel.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAtheerGuardrailLevel.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeAtheerPrivacyMode: FfiConverterRustBuffer {
+    typealias SwiftType = AtheerPrivacyMode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAtheerPrivacyMode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAtheerPrivacyMode.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeToolCall: FfiConverterRustBuffer {
+    typealias SwiftType = [ToolCall]
+
+    public static func write(_ value: [ToolCall], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeToolCall.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ToolCall] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ToolCall]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeToolCall.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeToolDefinition: FfiConverterRustBuffer {
+    typealias SwiftType = [ToolDefinition]
+
+    public static func write(_ value: [ToolDefinition], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeToolDefinition.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ToolDefinition] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ToolDefinition]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeToolDefinition.read(from: &buf))
+        }
+        return seq
+    }
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -1466,43 +2547,62 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_crash_log_path() != 8200) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_crash_log_path() != 3967) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_generate_stream() != 24474) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_generate_stream() != 10805) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_generate_sync() != 54248) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_generate_sync() != 7230) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_initialize() != 44585) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_has_checkpoint() != 50329) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_is_initialized() != 58606) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_initialize() != 2611) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_load_draft() != 37769) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_is_initialized() != 37127) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_poll_stream_token() != 5136) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_load_draft() != 20117) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_set_mode() != 57912) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_on_background() != 35132) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_status() != 34605) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_on_foreground() != 9317) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_stream_done() != 16552) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_on_low_memory() != 10358) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_method_atheerengine_unload_draft() != 38063) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_on_terminate() != 44477) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_atheer_ffi_checksum_constructor_atheerengine_new() != 13467) {
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_poll_stream_token() != 57068) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_reload_guardrail_patterns() != 59213) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_set_mode() != 32162) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_status() != 7139) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_stream_done() != 48624) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_atheer_ffi_checksum_method_atheerengine_unload_draft() != 21996) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_atheer_ffi_checksum_constructor_atheerengine_new() != 32973) {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiEnsureAtheerCoreInitialized()
     return InitializationResult.ok
 }()
 

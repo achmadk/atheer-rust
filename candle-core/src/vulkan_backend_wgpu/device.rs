@@ -145,6 +145,70 @@ impl VulkanDevice {
         Ok(())
     }
 
+    /// Read back a whole buffer via a MAP_READ staging buffer.
+    /// wgpu 30 does not allow mapping STORAGE buffers directly
+    /// (verified on lavapipe: map_async requires MAP_READ, which
+    /// cannot combine with STORAGE), so callers must allocate source
+    /// buffers with COPY_SRC usage and a 4-byte-multiple size.
+    pub(crate) fn read_buffer(&self, src: &wgpu::Buffer) -> Result<Vec<u8>> {
+        let size = src.size();
+        if size == 0 {
+            return Ok(vec![]);
+        }
+        let staging = self.allocate_buffer(
+            size,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        )?;
+        let mut encoder =
+            self.inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("readback-encoder"),
+                });
+        encoder.copy_buffer_to_buffer(src, 0, &staging, 0, size);
+        self.queue().submit(Some(encoder.finish()));
+        self.sync()?;
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mapped = loop {
+            match rx.try_recv() {
+                Ok(r) => break r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(crate::Error::Vulkan(VulkanError::Mapping(
+                            "read_buffer: map_async timed out".to_string(),
+                        )));
+                    }
+                    self.inner.device.poll(wgpu::PollType::Poll);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(crate::Error::Vulkan(VulkanError::Mapping(
+                        "read_buffer: map callback channel disconnected".to_string(),
+                    )));
+                }
+            }
+        };
+        mapped.map_err(|e| {
+            crate::Error::Vulkan(VulkanError::Mapping(format!(
+                "failed to map staging buffer: {e}"
+            )))
+        })?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| {
+                crate::Error::Vulkan(VulkanError::Mapping(format!(
+                    "failed to get mapped range: {e}"
+                )))
+            })?
+            .to_vec();
+        Ok(data)
+    }
+
     pub(crate) fn max_buffer_size(&self) -> u64 {
         self.inner.limits.max_buffer_size
     }
@@ -589,6 +653,170 @@ impl VulkanDevice {
 
         Ok(())
     }
+
+    /// Dispatch a quantized matmul kernel (MV for decode, MM for
+    /// prefill). `shader_src` is the full WGSL source (helpers +
+    /// kernel main). Bindings: 0 = weights (read-only storage, packed
+    /// bytes as u32 array), 1 = activations (F32, read-only),
+    /// 2 = output (F32, read-write), 3 = uniforms (QuantizedMeta).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_quantized(
+        &self,
+        shader_src: &str,
+        weights: &wgpu::Buffer,
+        act: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        meta: QuantizedMeta,
+        workgroups: (u32, u32, u32),
+    ) -> Result<()> {
+        let shader = self.compile_shader(shader_src)?;
+
+        let bind_group_layout =
+            self.inner
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("quantized-bind-group"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+
+        // Uniform buffer: 5 u32 fields = 20 bytes; allocate 32 (16-byte
+        // alignment padding, zero-filled).
+        let mut meta_bytes = vec![0u8; 32];
+        for (i, w) in meta.to_words().iter().enumerate() {
+            meta_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let uniform_buffer = self.allocate_buffer(
+            meta_bytes.len() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        )?;
+        self.queue().write_buffer(&uniform_buffer, 0, &meta_bytes);
+
+        let pipeline_layout =
+            self.inner
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("quantized-pipeline"),
+                    bind_group_layouts: &[Some(&bind_group_layout)],
+                    immediate_size: 0,
+                });
+
+        let pipeline =
+            self.inner
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("quantized-matmul"),
+                    layout: Some(&pipeline_layout),
+                    module: &shader,
+                    entry_point: Some("main"),
+                    cache: None,
+                    compilation_options: Default::default(),
+                });
+
+        let bind_group = self
+            .inner
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("quantized-bind-group"),
+                layout: &bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: weights,
+                            offset: 0,
+                            size: None,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: act,
+                            offset: 0,
+                            size: None,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: output,
+                            offset: 0,
+                            size: None,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &uniform_buffer,
+                            offset: 0,
+                            size: None,
+                        }),
+                    },
+                ],
+            });
+
+        let mut encoder =
+            self.inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("quantized-encoder"),
+                });
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("quantized-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
+        }
+
+        self.inner.queue.submit(Some(encoder.finish()));
+        self.sync()?;
+
+        Ok(())
+    }
 }
 
 /// Metadata passed to the GEMM compute shader as a uniform buffer.
@@ -635,6 +863,36 @@ impl GemmMeta {
             self.dst_stride_m,
             self.dst_stride_n,
         ]
+    }
+}
+
+/// Metadata passed to the quantized matmul shaders as a uniform
+/// buffer. Field order MUST match the `Meta` struct in
+/// `shaders::QUANTIZED_MV_SHADER` / `QUANTIZED_MM_SHADER`.
+/// `dtype_code`: 0 = Q4_0, 1 = Q8_0, 2 = Q4K.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuantizedMeta {
+    pub n: u32,
+    pub k: u32,
+    pub m: u32,
+    pub act_offset: u32,
+    pub dtype_code: u32,
+}
+
+impl QuantizedMeta {
+    fn to_words(self) -> [u32; 5] {
+        [self.n, self.k, self.m, self.act_offset, self.dtype_code]
+    }
+
+    /// Map a GGML dtype to the shader dtype_code; `None` if unsupported.
+    pub(crate) fn dtype_code(dtype: crate::quantized::GgmlDType) -> Option<u32> {
+        use crate::quantized::GgmlDType;
+        match dtype {
+            GgmlDType::Q4_0 => Some(0),
+            GgmlDType::Q8_0 => Some(1),
+            GgmlDType::Q4K => Some(2),
+            _ => None,
+        }
     }
 }
 

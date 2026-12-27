@@ -156,3 +156,214 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     c.data[c_idx] = sum;
 }
 "#;
+
+/// Shared WGSL helpers for quantized kernels: packed-byte access, f16
+/// scale decoding, and per-element dequantization for Q4_0 / Q8_0 / Q4K.
+/// Semantics mirror candle's CPU `Block*::to_float` in
+/// `quantized/k_quants.rs` exactly. Prepend to the kernel mains below.
+pub const QUANTIZED_DEQUANT_HELPERS: &str = r#"
+struct BufU32 { data: array<u32> }
+
+@group(0) @binding(0)
+var<storage, read> weights : BufU32;
+
+fn wbyte(pos: u32) -> u32 {
+    let w = weights.data[pos >> 2u];
+    return (w >> ((pos & 3u) * 8u)) & 0xFFu;
+}
+
+fn f16_to_f32(h: u32) -> f32 {
+    let sign = (h >> 15u) & 1u;
+    let exp = (h >> 10u) & 0x1Fu;
+    let man = h & 0x3FFu;
+    var v: f32 = 0.0;
+    if (exp == 0u) {
+        v = f32(man) * 5.9604645e-8;
+    } else if (exp == 31u) {
+        v = select(0.0, 3.4028235e38, man == 0u);
+    } else {
+        v = (1.0 + f32(man) / 1024.0) * exp2(f32(exp) - 15.0);
+    }
+    return select(v, -v, sign == 1u);
+}
+
+fn scale_f16(pos: u32) -> f32 {
+    let lo = wbyte(pos);
+    let hi = wbyte(pos + 1u);
+    return f16_to_f32(lo | (hi << 8u));
+}
+
+fn dequant_q4_0(idx: u32) -> f32 {
+    let blk = idx >> 5u;
+    let j = idx & 31u;
+    let bp = blk * 18u;
+    let d = scale_f16(bp);
+    let q = wbyte(bp + 2u + (j & 15u));
+    let nib = select(q & 0xFu, q >> 4u, j >= 16u);
+    return (f32(nib) - 8.0) * d;
+}
+
+fn dequant_q8_0(idx: u32) -> f32 {
+    let blk = idx >> 5u;
+    let j = idx & 31u;
+    let bp = blk * 34u;
+    let d = scale_f16(bp);
+    let q = wbyte(bp + 2u + j);
+    let signed = select(f32(q), f32(q) - 256.0, q >= 128u);
+    return signed * d;
+}
+
+fn scale_min_k4(j: u32, base: u32) -> vec2<u32> {
+    if (j < 4u) {
+        let d = wbyte(base + j) & 63u;
+        let m = wbyte(base + j + 4u) & 63u;
+        return vec2<u32>(d, m);
+    }
+    let d = (wbyte(base + j + 4u) & 0xFu) | ((wbyte(base + j - 4u) >> 6u) << 4u);
+    let m = (wbyte(base + j + 4u) >> 4u) | ((wbyte(base + j) >> 6u) << 4u);
+    return vec2<u32>(d, m);
+}
+
+fn dequant_q4k(idx: u32) -> f32 {
+    let blk = idx / 256u;
+    let e = idx % 256u;
+    let bp = blk * 144u;
+    let d = scale_f16(bp);
+    let dm = scale_f16(bp + 2u);
+    let sub = e >> 5u;
+    let sm = scale_min_k4(sub, bp + 4u);
+    let byte_pos = bp + 16u + (e >> 6u) * 32u + (e & 31u);
+    let q = wbyte(byte_pos);
+    let nib = select(q & 0xFu, q >> 4u, ((e >> 5u) & 1u) == 1u);
+    return d * f32(sm.x) * f32(nib) - dm * f32(sm.y);
+}
+
+fn dequant(idx: u32, dtype_code: u32) -> f32 {
+    switch (dtype_code) {
+        case 0u: { return dequant_q4_0(idx); }
+        case 1u: { return dequant_q8_0(idx); }
+        default: { return dequant_q4k(idx); }
+    }
+}
+"#;
+
+/// Quantized matrix-vector kernel (decode): one workgroup per output
+/// row, gridDim.x = n. Activations are F32 at element offset
+/// `act_offset`; each thread strides over k, then a workgroup tree
+/// reduction produces the row dot product. Prepend
+/// `QUANTIZED_DEQUANT_HELPERS` to this source before compiling.
+pub const QUANTIZED_MV_SHADER: &str = r#"
+struct BufF32 { data: array<f32> }
+struct Meta {
+    n: u32,
+    k: u32,
+    m: u32,
+    act_offset: u32,
+    dtype_code: u32,
+}
+
+@group(0) @binding(1)
+var<storage, read> act : BufF32;
+
+@group(0) @binding(2)
+var<storage, read_write> out : BufF32;
+
+@group(0) @binding(3)
+var<uniform> params : Meta;
+
+var<workgroup> partial : array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.x;
+    let t = lid.x;
+    var acc = 0.0;
+    var idx = t;
+    loop {
+        if (idx >= params.k) { break; }
+        acc += dequant(row * params.k + idx, params.dtype_code)
+             * act.data[params.act_offset + idx];
+        idx += 256u;
+    }
+    partial[t] = acc;
+    workgroupBarrier();
+    var stride = 128u;
+    loop {
+        if (stride == 0u) { break; }
+        if (t < stride) { partial[t] += partial[t + stride]; }
+        workgroupBarrier();
+        stride >>= 1u;
+    }
+    if (t == 0u) { out.data[row] = partial[0]; }
+}
+"#;
+
+/// Quantized GEMM kernel (prefill): one workgroup per (output row,
+/// 32-token seq block). Phase 1 dequantizes a 256-element k-chunk of
+/// the weight row into workgroup memory; phase 2 accumulates it
+/// against 32 activation rows, so each weight element is read once
+/// per 32 tokens. Grid: (n, ceil(m/32)). Prepend
+/// `QUANTIZED_DEQUANT_HELPERS` before compiling.
+pub const QUANTIZED_MM_SHADER: &str = r#"
+struct BufF32 { data: array<f32> }
+struct Meta {
+    n: u32,
+    k: u32,
+    m: u32,
+    act_offset: u32,
+    dtype_code: u32,
+}
+
+@group(0) @binding(1)
+var<storage, read> act : BufF32;
+
+@group(0) @binding(2)
+var<storage, read_write> out : BufF32;
+
+@group(0) @binding(3)
+var<uniform> params : Meta;
+
+var<workgroup> wchunk : array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.x;
+    let seq0 = wg.y * 32u;
+    let t = lid.x;
+    var acc = 0.0;
+    var k0 = 0u;
+    loop {
+        if (k0 >= params.k) { break; }
+        let idx = k0 + t;
+        if (idx < params.k) {
+            wchunk[t] = dequant(row * params.k + idx, params.dtype_code);
+        } else {
+            wchunk[t] = 0.0;
+        }
+        workgroupBarrier();
+        let remain = min(256u, params.k - k0);
+        if (t < 32u) {
+            let seq = seq0 + t;
+            if (seq < params.m) {
+                let abase = params.act_offset + seq * params.k + k0;
+                var s = 0.0;
+                for (var j = 0u; j < remain; j = j + 1u) {
+                    s += wchunk[j] * act.data[abase + j];
+                }
+                acc += s;
+            }
+        }
+        workgroupBarrier();
+        k0 += 256u;
+    }
+    if (t < 32u && seq0 + t < params.m) {
+        out.data[(seq0 + t) * params.n + row] = acc;
+    }
+}
+"#;

@@ -652,9 +652,14 @@ The backend system is designed for graceful degradation at every level:
 
 ### 10.3 Model Support
 
-- LLaMA, Mistral, Gemma, Phi, Qwen 2, and any model convertible to the GGUF format
-- Quantization: Q4_0, Q4_K_M, Q4_K_S, Q5_0, Q5_K_M, Q8_0, F16
-- Context length: up to `max_seq_len` configured at engine creation (tested to 8K)
+- LLaMA-architecture GGUF models, LFM2, and Gemma 4 (E2B verified against
+  llama.cpp greedy output; E4B in progress — see BENCHMARKS.md). Other GGUF
+  architectures (Mistral, Phi, Qwen, …) are not yet dispatched to a dedicated
+  loader and fall back to the LLaMA loader, which may mis-load them.
+- Quantization: Q4_0, Q4_K_M, Q4_K_S, Q5_0, Q5_K_M, Q8_0, F16 (CPU/Metal);
+  Vulkan quantized kernels currently cover Q4_0/Q8_0/Q4K
+- Context length: GGUF-declared context clamped by loader support and the
+  `max_context_len` config cap (mobile policy default 8192)
 
 ---
 
@@ -662,11 +667,11 @@ The backend system is designed for graceful degradation at every level:
 
 | Capability | **Atheer** | llama.cpp | MLC LLM | ExecuTorch | MLX Swift |
 |---|---|---|---|---|---|
-| iOS NPU (ANE) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Android NPU (NNAPI) | ✅ | ❌ | ❌ | ✅ Qualcomm | N/A |
+| iOS NPU (ANE) | ✅ small models only¹ | ❌ | ❌ | ❌ | ❌ |
+| Android NPU (NNAPI) | ❌ for quantized LLMs² | ❌ | ❌ | ✅ Qualcomm | N/A |
 | iOS GPU | ✅ Metal | ✅ Metal | ✅ Metal | ❌ | ✅ Metal |
-| Android GPU | ✅ Vulkan | ✅ Vulkan | ✅ Vulkan | ❌ | N/A |
-| NPU-first auto-probe | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Android GPU | ✅ Vulkan³ | ✅ Vulkan | ✅ Vulkan | ❌ | N/A |
+| NPU-first auto-probe | ✅ (probe order)² | ❌ | ❌ | ❌ | ❌ |
 | Per-op device routing | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Predictive thermal orchestration | ✅ | ❌ | ❌ | ❌ | ❌ |
 | L1/L2/L3 KV cache | ✅ | ❌ | ❌ | ❌ | ❌ |
@@ -675,6 +680,12 @@ The backend system is designed for graceful degradation at every level:
 | Built-in agent loop | ✅ | ❌ | ❌ | ❌ | ❌ |
 | UniFFI Swift + Kotlin | ✅ | ❌ C API | ✅ separate | ❌ | ❌ Swift only |
 | Memory safety | ✅ Rust | ❌ C/C++ | ❌ C++/Python | ❌ C++ | ✅ Swift |
+
+¹ ANE/CoreML execution is gated to ≤200M-parameter `.mlpackage` models; LLM-scale Gemma-class models fall back to Metal.
+
+² Probing/selection plumbing exists, but quantized GGUF execution on NNAPI is not supported in vendored candle and is de-scoped from performance claims pending op coverage (see BENCHMARKS.md).
+
+³ WGSL quantized MV/MM kernels verified against a CPU reference on desktop Vulkan (lavapipe); physical Android device throughput numbers are pending (see BENCHMARKS.md).
 
 Atheer is the only engine that spans all of these dimensions in a single codebase.
 
@@ -693,9 +704,12 @@ first principles:
 - **Agent loops** must be a built-in primitive, not an application-layer add-on
 
 By building all of these into a single Rust codebase with unified mobile bindings,
-Atheer offers a mobile inference solution that no other engine can match — not in
-accelerator coverage, not in thermal behavior, not in memory efficiency, and not in
-developer ergonomics.
+Atheer spans a capability surface (security primitives, privacy modes, hierarchical
+encrypted KV cache, grammar-constrained decoding, agent loop) that general-purpose
+engines do not bundle together. Performance claims are limited to measured rows in
+`BENCHMARKS.md` (device, backend, quant, and workload named); burst throughput
+comparisons against reference engines on physical mobile hardware remain pending
+device validation and are not claimed here.
 
 ---
 

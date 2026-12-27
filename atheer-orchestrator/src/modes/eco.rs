@@ -1,61 +1,7 @@
-use std::collections::{HashMap, VecDeque};
-
-pub struct NGramCache {
-    ngrams: HashMap<Vec<u32>, Vec<u32>>,
-    max_order: usize,
-    max_entries: usize,
-    access_order: VecDeque<Vec<u32>>,
-}
-
-impl NGramCache {
-    pub fn new(max_order: usize, max_entries: usize) -> Self {
-        Self {
-            ngrams: HashMap::new(),
-            max_order,
-            max_entries,
-            access_order: VecDeque::new(),
-        }
-    }
-
-    pub fn insert(&mut self, prefix: &[u32], continuation: &[u32]) {
-        if prefix.len() > self.max_order || continuation.is_empty() {
-            return;
-        }
-
-        let prefix_key = prefix.to_vec();
-
-        self.ngrams
-            .entry(prefix_key.clone())
-            .or_default()
-            .extend(continuation.iter().take(10));
-
-        if !self.access_order.contains(&prefix_key) {
-            self.access_order.push_back(prefix_key);
-            if self.access_order.len() > self.max_entries {
-                if let Some(oldest) = self.access_order.pop_front() {
-                    self.ngrams.remove(&oldest);
-                }
-            }
-        }
-    }
-
-    pub fn get(&self, prefix: &[u32]) -> Option<&Vec<u32>> {
-        self.ngrams.get(prefix)
-    }
-
-    pub fn lookup(&self, prefix: &[u32]) -> Option<u32> {
-        self.ngrams.get(prefix)?.first().copied()
-    }
-
-    pub fn clear(&mut self) {
-        self.ngrams.clear();
-        self.access_order.clear();
-    }
-
-    pub fn size(&self) -> usize {
-        self.ngrams.len()
-    }
-}
+/// NGram cache implementation lives in atheer-core (`crate::ngram`)
+/// so the core generation loop can draft with it; re-exported here to
+/// preserve the `atheer_orchestrator::NGramCache` path.
+pub use atheer_core::ngram::NGramCache;
 
 #[allow(dead_code)]
 pub struct EcoMode {
