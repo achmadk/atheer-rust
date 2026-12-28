@@ -1711,6 +1711,10 @@ mod tests {
     /// token (identical logits at identical positions) and produce
     /// byte-identical greedy output to plain decoding. Catches
     /// position-accounting bugs in generate_speculative.
+    ///
+    /// Skips when the test model has no KV-truncate support (e.g. the
+    /// LFM2 model CI downloads): generate_speculative rejects such
+    /// drafts by design.
     #[test]
     fn test_speculative_identical_draft_matches_plain() {
         let Some(model_path) = crate::test_model::ensure_test_model() else {
@@ -1744,6 +1748,12 @@ mod tests {
 
         let mut target = load(&model_path);
         let mut draft = load(&model_path);
+        if !draft.model.weights.supports_kv_truncate() {
+            eprintln!(
+                "skipping speculative test: test model has no KV truncate support (needs Llama/Gemma4)"
+            );
+            return;
+        }
         let (mut total_accepted, mut total_proposed) = (0u64, 0u64);
         let (spec_text, _, _) = target
             .generate_speculative(prompt, 8, &mut draft, 4, None, |a, t| {
