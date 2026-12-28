@@ -100,6 +100,14 @@ impl VulkanDevice {
         size: u64,
         usage: wgpu::BufferUsages,
     ) -> Result<wgpu::Buffer> {
+        // Round up to a 4-byte multiple: queue.write_buffer copy sizes and
+        // buffer-to-buffer copies must respect COPY_BUFFER_ALIGNMENT (4),
+        // which odd f16/bf16 element counts would otherwise violate.
+        let size = if size == 0 {
+            0
+        } else {
+            size.next_multiple_of(4)
+        };
         let buffer = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wgpu-buffer"),
             size,
@@ -127,16 +135,29 @@ impl VulkanDevice {
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
-        self.inner.queue.write_buffer(buffer, offset, data);
+        // wgpu requires the copy size to be a multiple of
+        // COPY_BUFFER_ALIGNMENT (4); pad short payloads with zeros.
+        // Buffers are allocated 4-byte-rounded (see allocate_buffer),
+        // so padded writes never overflow. Callers must still pass a
+        // 4-byte-aligned offset.
+        if data.len() % 4 == 0 {
+            self.inner.queue.write_buffer(buffer, offset, data);
+        } else {
+            let mut padded = data.to_vec();
+            padded.resize(data.len().next_multiple_of(4), 0);
+            self.inner.queue.write_buffer(buffer, offset, &padded);
+        }
         Ok(())
     }
 
     pub fn new_buffer_with_data(&self, data: &[u8]) -> Result<wgpu::Buffer> {
         let buffer = self.allocate_buffer(
             data.len() as u64,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         )?;
-        self.queue().write_buffer(&buffer, 0, data);
+        self.write_buffer(&buffer, 0, data)?;
         Ok(buffer)
     }
 
@@ -935,11 +956,13 @@ impl BackendDevice for VulkanDevice {
         let size = elem_count * dtype.size_in_bytes();
         let buffer = self.allocate_buffer(
             size as u64,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         )?;
 
         let zero_bytes = vec![0u8; size as usize];
-        self.queue().write_buffer(&buffer, 0, &zero_bytes);
+        self.write_buffer(&buffer, 0, &zero_bytes)?;
 
         Ok(VulkanStorage::new(buffer, elem_count, dtype, self.clone()))
     }
@@ -949,7 +972,9 @@ impl BackendDevice for VulkanDevice {
         let size = elem_count * dtype.size_in_bytes();
         let buffer = self.allocate_buffer(
             size as u64,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         )?;
         Ok(VulkanStorage::new(buffer, elem_count, dtype, self.clone()))
     }
@@ -960,13 +985,15 @@ impl BackendDevice for VulkanDevice {
         let size = elem_count * dtype.size_in_bytes();
         let buffer = self.allocate_buffer(
             size as u64,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         )?;
 
         let bytes: Vec<u8> =
             unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, size).to_vec() };
 
-        self.queue().write_buffer(&buffer, 0, &bytes);
+        self.write_buffer(&buffer, 0, &bytes)?;
 
         Ok(VulkanStorage::new(buffer, elem_count, dtype, self.clone()))
     }
@@ -1048,9 +1075,11 @@ impl BackendDevice for VulkanDevice {
         let size = data.len();
         let buffer = self.allocate_buffer(
             size as u64,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         )?;
-        self.queue().write_buffer(&buffer, 0, &data);
+        self.write_buffer(&buffer, 0, &data)?;
 
         Ok(VulkanStorage::new(buffer, elem_count, dtype, self.clone()))
     }

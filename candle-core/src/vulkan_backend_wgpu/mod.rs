@@ -89,9 +89,12 @@ impl VulkanStorage {
     #[allow(dead_code)]
     fn alloc_result_storage(&self, elem_count: usize) -> Result<VulkanStorage> {
         let size = elem_count * self.dtype.size_in_bytes();
-        let buffer = self
-            .device
-            .allocate_buffer(size as u64, wgpu::BufferUsages::STORAGE)?;
+        let buffer = self.device.allocate_buffer(
+            size as u64,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        )?;
         Ok(VulkanStorage::new(
             buffer,
             elem_count,
@@ -228,60 +231,51 @@ impl VulkanStorage {
             crate::bail!("data too large for wgpu storage");
         }
 
-        match self.dtype {
-            DType::F32 => {
-                let bytes: Vec<u8> = data.iter().flat_map(|&x| x.to_le_bytes()).collect();
-                self.device
-                    .write_buffer(&self.buffer, offset_bytes as u64, &bytes)?;
-            }
-            DType::F16 => {
-                let halfs: Vec<u16> = data
-                    .iter()
-                    .map(|&x| half::f16::from_f32(x).to_bits())
-                    .collect();
-                let bytes: Vec<u8> = halfs.iter().flat_map(|&h| h.to_le_bytes()).collect();
-                self.device
-                    .write_buffer(&self.buffer, offset_bytes as u64, &bytes)?;
-            }
-            DType::BF16 => {
-                let halfs: Vec<u16> = data
-                    .iter()
-                    .map(|&x| half::bf16::from_f32(x).to_bits())
-                    .collect();
-                let bytes: Vec<u8> = halfs.iter().flat_map(|&h| h.to_le_bytes()).collect();
-                self.device
-                    .write_buffer(&self.buffer, offset_bytes as u64, &bytes)?;
-            }
+        let bytes: Vec<u8> = match self.dtype {
+            DType::F32 => data.iter().flat_map(|&x| x.to_le_bytes()).collect(),
+            DType::F16 => data
+                .iter()
+                .flat_map(|&x| half::f16::from_f32(x).to_bits().to_le_bytes())
+                .collect(),
+            DType::BF16 => data
+                .iter()
+                .flat_map(|&x| half::bf16::from_f32(x).to_bits().to_le_bytes())
+                .collect(),
             _ => {
                 return Err(Error::Vulkan(VulkanError::Message(format!(
                     "write_from_f32 not supported for dtype {:?}",
                     self.dtype
                 ))))
             }
+        };
+
+        if offset_bytes % 4 == 0 {
+            // `write_buffer` pads the payload to a 4-byte multiple itself.
+            self.device
+                .write_buffer(&self.buffer, offset_bytes as u64, &bytes)?;
+        } else {
+            // queue.write_buffer requires a 4-byte-aligned offset, which an
+            // odd f16/bf16 element offset violates. Splice into the current
+            // contents and rewrite the whole (padded) buffer instead.
+            let mut cur = self.read_to_bytes()?;
+            cur.splice(
+                offset_bytes..offset_bytes + bytes.len(),
+                bytes.iter().copied(),
+            );
+            self.device.write_buffer(&self.buffer, 0, &cur)?;
         }
         Ok(())
     }
 
     fn read_to_bytes(&self) -> Result<Vec<u8>> {
-        self.device.sync()?;
-        let _size = self.count * self.dtype.size_in_bytes();
-        let slice = self.buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            tx.send(result).unwrap();
-        });
-        rx.recv().unwrap().map_err(|e| {
-            Error::Vulkan(VulkanError::Mapping(format!("failed to map buffer: {}", e)))
-        })?;
-        let data = slice
-            .get_mapped_range()
-            .map_err(|e| {
-                Error::Vulkan(VulkanError::Mapping(format!(
-                    "failed to get mapped range: {}",
-                    e
-                )))
-            })?
-            .to_vec();
+        // STORAGE buffers cannot be mapped directly (map_async requires
+        // MAP_READ, which cannot combine with STORAGE); read back through
+        // the MAP_READ staging buffer in `read_buffer`. Storage buffers
+        // carry COPY_SRC so the staging copy validates. Buffers are
+        // allocated 4-byte-rounded, so truncate any padding.
+        let size = self.count * self.dtype.size_in_bytes();
+        let mut data = self.device.read_buffer(&self.buffer)?;
+        data.truncate(size);
         Ok(data)
     }
 
@@ -456,7 +450,9 @@ impl BackendStorage for VulkanStorage {
 
         let output = self.device.allocate_buffer(
             (count * self.dtype.size_in_bytes()) as u64,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         )?;
 
         self.device.dispatch_affine(
@@ -639,7 +635,9 @@ impl BackendStorage for VulkanStorage {
             "add" => {
                 let output = self.device.allocate_buffer(
                     (count * self.dtype.size_in_bytes()) as u64,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
                 )?;
 
                 self.device.dispatch_binary_op(
@@ -914,7 +912,9 @@ impl BackendStorage for VulkanStorage {
             DType::F32 => {
                 let output = self.device.allocate_buffer(
                     (out_count * self.dtype.size_in_bytes()) as u64,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
                 )?;
                 self.device.dispatch_gemm(
                     shaders::GEMM_SHADER,
@@ -951,7 +951,9 @@ impl BackendStorage for VulkanStorage {
                 // may only combine with COPY_DST, not STORAGE, so we do not add it.)
                 let out_f32 = self.device.allocate_buffer(
                     (out_count * DType::F32.size_in_bytes()) as u64,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
                 )?;
 
                 // When up-converting we materialize contiguous f32 operands, so

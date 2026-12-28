@@ -129,7 +129,7 @@ var<storage, read> b : Buffer;
 var<storage, read_write> c : Buffer;
 
 @group(0) @binding(3)
-var<uniform> meta : Metadata;
+var<uniform> md : Metadata;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -137,22 +137,22 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let col = global_id.y;
     let batch = global_id.z;
 
-    if (row >= meta.m || col >= meta.n || batch >= meta.batch) {
+    if (row >= md.m || col >= md.n || batch >= md.batch) {
         return;
     }
 
-    let a_base = meta.lhs_offset + batch * meta.lhs_batch_stride + row * meta.lhs_stride_m;
-    let b_base = meta.rhs_offset + batch * meta.rhs_batch_stride + col * meta.rhs_stride_n;
+    let a_base = md.lhs_offset + batch * md.lhs_batch_stride + row * md.lhs_stride_m;
+    let b_base = md.rhs_offset + batch * md.rhs_batch_stride + col * md.rhs_stride_n;
 
     var sum = 0.0;
-    for (var kk = 0u; kk < meta.k; kk = kk + 1u) {
-        let a_idx = a_base + kk * meta.lhs_stride_k;
-        let b_idx = b_base + kk * meta.rhs_stride_k;
+    for (var kk = 0u; kk < md.k; kk = kk + 1u) {
+        let a_idx = a_base + kk * md.lhs_stride_k;
+        let b_idx = b_base + kk * md.rhs_stride_k;
         sum = sum + a.data[a_idx] * b.data[b_idx];
     }
 
-    let c_idx = meta.dst_offset + batch * (meta.m * meta.n)
-        + row * meta.dst_stride_m + col * meta.dst_stride_n;
+    let c_idx = md.dst_offset + batch * (md.m * md.n)
+        + row * md.dst_stride_m + col * md.dst_stride_n;
     c.data[c_idx] = sum;
 }
 "#;
