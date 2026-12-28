@@ -24,23 +24,6 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn extract_log_prob(logits: &candle_core::Tensor, token: u32) -> Option<f32> {
-    let logits = logits.squeeze(0).ok()?;
-    let p: Vec<f32> = logits.to_vec1().ok()?;
-    let max_logit = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let shifted: Vec<f32> = p.iter().map(|x| (x - max_logit).exp()).collect();
-    let sum: f32 = shifted.iter().sum();
-    if sum <= 0.0 {
-        return Some(-10.0);
-    }
-    let prob = *shifted.get(token as usize)? / sum;
-    if prob <= 0.0 {
-        Some(-10.0)
-    } else {
-        Some(prob.ln())
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct InferenceEngineConfig {
     pub max_generation_time_ms: Option<u64>,
@@ -53,6 +36,43 @@ impl Default for InferenceEngineConfig {
             max_generation_time_ms: Some(30_000),
             max_seq_len: 4096,
         }
+    }
+}
+
+/// Pin `RAYON_NUM_THREADS` to available parallelism when the user has
+/// not set either candle thread env var. Candle derives its CPU thread
+/// count from these vars (else physical cores); on mobile there is no
+/// process environment, so engine construction makes the count explicit
+/// and deterministic before any parallel work spawns the pool.
+fn pin_default_thread_env() {
+    if std::env::var_os("RAYON_NUM_THREADS").is_none()
+        && std::env::var_os("CANDLE_NUM_THREADS").is_none()
+    {
+        if let Ok(n) = std::thread::available_parallelism() {
+            std::env::set_var("RAYON_NUM_THREADS", n.get().to_string());
+        }
+    }
+}
+
+/// Train `cache` on every (prefix -> next token) window in `seq`.
+fn train_ngram_sequence(cache: &mut crate::ngram::NGramCache, seq: &[u32], order: usize) {
+    if seq.len() > order {
+        for i in 0..=(seq.len() - order - 1) {
+            cache.insert(&seq[i..i + order], &seq[i + order..i + order + 1]);
+        }
+    }
+}
+
+/// Train `cache` on the single transition `seq_before -> token`.
+fn train_ngram_append(
+    cache: &mut crate::ngram::NGramCache,
+    seq_before: &[u32],
+    token: u32,
+    order: usize,
+) {
+    if seq_before.len() >= order {
+        let prefix = &seq_before[seq_before.len() - order..];
+        cache.insert(prefix, &[token]);
     }
 }
 
@@ -97,6 +117,14 @@ pub struct InferenceEngine {
     /// Set via `with_model_id()` during engine initialization.
     model_id: Option<String>,
 
+    /// NGram prompt-lookup drafting cache (Eco mode). When set,
+    /// `generate()` drafts candidate continuations from observed
+    /// n-grams and verifies them sequentially against the model.
+    ngram_cache: Option<crate::ngram::NGramCache>,
+    ngram_order: usize,
+    ngram_proposed: u64,
+    ngram_accepted: u64,
+
     #[cfg(feature = "auto-backend")]
     backend: Option<std::sync::Arc<atheer_accel::BackendManager>>,
     #[cfg(feature = "auto-backend")]
@@ -127,8 +155,19 @@ impl InferenceEngine {
         config: SamplingConfig,
         max_seq_len: usize,
     ) -> Result<Self> {
+        pin_default_thread_env();
         // Device validation is performed upstream by BackendManager.device()
         // which falls back to CPU if the requested device is unavailable.
+        // Respect GGUF BOS metadata when the tokenizer.json itself does not
+        // add it (e.g. Gemma 4), matching the reference engine's prompt tokens.
+        let tokenizer = if model.add_bos_token {
+            match model.bos_token_id {
+                Some(bos) => tokenizer.with_bos_token_id(bos),
+                None => tokenizer,
+            }
+        } else {
+            tokenizer
+        };
         Ok(Self {
             model,
             tokenizer,
@@ -144,6 +183,10 @@ impl InferenceEngine {
             checkpoint_every_n_tokens: None,
             last_checkpoint_uuid: None,
             model_id: None,
+            ngram_cache: None,
+            ngram_order: 3,
+            ngram_proposed: 0,
+            ngram_accepted: 0,
             #[cfg(feature = "auto-backend")]
             backend: None,
             #[cfg(feature = "auto-backend")]
@@ -178,11 +221,56 @@ impl InferenceEngine {
             device
         );
         let model = Model::from_gguf(model_path, &device, None)?;
-        Self::new(model, tokenizer, config, max_seq_len)
+        // Attach the backend manager so device_for_op routing (Eco mode)
+        // and backend_name() telemetry reflect the auto-selected backend.
+        Ok(Self::new(model, tokenizer, config, max_seq_len)?
+            .with_backend(std::sync::Arc::new(backend)))
     }
 
     pub fn with_sampler(&mut self, sampler: Box<dyn Sampler>) {
         self.sampler = sampler;
+    }
+
+    /// Enable NGram prompt-lookup drafting in `generate()`.
+    ///
+    /// Continuations observed in the prompt and generated stream are
+    /// cached as draft candidates and verified sequentially against
+    /// this model (early exit on first mismatch). Output is identical
+    /// to plain decoding: a draft token is accepted only when it
+    /// equals the token sampled from the target logits, and rejected
+    /// drafts never enter the KV cache (each verify forward inputs
+    /// the previous accepted token), so no rollback is required.
+    pub fn set_ngram_drafting(&mut self, enabled: bool, order: usize) {
+        if enabled {
+            self.ngram_order = order.clamp(1, 5);
+            if self.ngram_cache.is_none() {
+                self.ngram_cache = Some(crate::ngram::NGramCache::new(self.ngram_order, 10000));
+            }
+        } else {
+            self.ngram_cache = None;
+        }
+    }
+
+    /// Builder-style version of `set_ngram_drafting`.
+    pub fn with_ngram_drafting(mut self, enabled: bool, order: usize) -> Self {
+        self.set_ngram_drafting(enabled, order);
+        self
+    }
+
+    /// Cumulative NGram drafting statistics `(proposed, accepted)`
+    /// since engine creation or last `reset_ngram_stats`.
+    pub fn ngram_stats(&self) -> (u64, u64) {
+        (self.ngram_proposed, self.ngram_accepted)
+    }
+
+    pub fn reset_ngram_stats(&mut self) {
+        self.ngram_proposed = 0;
+        self.ngram_accepted = 0;
+    }
+
+    /// Number of n-gram entries currently cached (0 when disabled).
+    pub fn ngram_cache_size(&self) -> usize {
+        self.ngram_cache.as_ref().map(|c| c.size()).unwrap_or(0)
     }
 
     /// Attach a content moderation pipeline.
@@ -399,46 +487,160 @@ impl InferenceEngine {
             }
         }
 
-        // Auto-regressive loop
+        // Auto-regressive loop, with optional NGram prompt-lookup drafting.
+        // Draft candidates are verified sequentially with early exit:
+        // each verify forward inputs the previous (accepted) token, so
+        // rejected drafts never enter the KV cache and no rollback is
+        // needed. A draft token is accepted only when it equals the
+        // token sampled from the target logits, so output is identical
+        // to plain decoding.
         let mut pos = self.last_pos + prompt_len;
-        for _ in 1..max_tokens {
-            if let Some(timeout_ms) = max_generation_time_ms {
-                let elapsed = start.elapsed().as_millis() as u64;
-                if elapsed >= timeout_ms {
-                    // Checkpoint on timeout before returning
-                    self.maybe_auto_checkpoint(generated_tokens.len());
-                    return Err(AtheerCoreError::Timeout {
-                        elapsed_ms: elapsed,
-                        tokens_generated: generated_tokens.len(),
-                    });
+        if self.ngram_cache.is_some() {
+            let order = self.ngram_order;
+            let mut seq: Vec<u32> = input_ids.clone();
+            if let Some(cache) = self.ngram_cache.as_mut() {
+                train_ngram_sequence(cache, &seq, order);
+                if let Some(&first) = generated_tokens.first() {
+                    train_ngram_append(cache, &seq, first, order);
                 }
             }
+            seq.extend_from_slice(&generated_tokens);
 
-            if self.is_stop_token(next_token) {
-                break;
+            while (generated_tokens.len() as u32) < max_tokens {
+                if let Some(timeout_ms) = max_generation_time_ms {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    if elapsed >= timeout_ms {
+                        self.maybe_auto_checkpoint(generated_tokens.len());
+                        return Err(AtheerCoreError::Timeout {
+                            elapsed_ms: elapsed,
+                            tokens_generated: generated_tokens.len(),
+                        });
+                    }
+                }
+                if self.is_stop_token(next_token) {
+                    break;
+                }
+                if pos >= self.max_seq_len {
+                    break;
+                }
+
+                let remaining = (max_tokens - generated_tokens.len() as u32) as usize;
+                let draft: Vec<u32> = if seq.len() >= order {
+                    let suffix = &seq[seq.len() - order..];
+                    self.ngram_cache
+                        .as_ref()
+                        .and_then(|c| c.get(suffix))
+                        .map(|cont| cont.iter().take(4).copied().collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let draft: Vec<u32> = draft.into_iter().take(remaining).collect();
+
+                if draft.is_empty() {
+                    let token_tensor = Tensor::new(&[next_token as i64][..], &device)
+                        .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
+                        .unsqueeze(0)
+                        .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
+                    let logits = self
+                        .model
+                        .weights
+                        .forward(&token_tensor, pos)
+                        .map_err(|e| AtheerCoreError::GenerationFailed(format!("Forward: {e}")))?;
+                    let t = self
+                        .sampler
+                        .sample(&logits, &generated_tokens)
+                        .map_err(|e| AtheerCoreError::GenerationFailed(format!("Sampling: {e}")))?;
+                    if let Some(cache) = self.ngram_cache.as_mut() {
+                        train_ngram_append(cache, &seq, t, order);
+                    }
+                    generated_tokens.push(t);
+                    seq.push(t);
+                    next_token = t;
+                    pos += 1;
+                    self.maybe_auto_checkpoint(generated_tokens.len());
+                } else {
+                    self.ngram_proposed += draft.len() as u64;
+                    let mut accepted: u64 = 0;
+                    for cand in draft {
+                        if (generated_tokens.len() as u32) >= max_tokens || pos >= self.max_seq_len
+                        {
+                            break;
+                        }
+                        let token_tensor = Tensor::new(&[next_token as i64][..], &device)
+                            .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
+                            .unsqueeze(0)
+                            .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
+                        let logits =
+                            self.model
+                                .weights
+                                .forward(&token_tensor, pos)
+                                .map_err(|e| {
+                                    AtheerCoreError::GenerationFailed(format!("Forward: {e}"))
+                                })?;
+                        let t = self
+                            .sampler
+                            .sample(&logits, &generated_tokens)
+                            .map_err(|e| {
+                                AtheerCoreError::GenerationFailed(format!("Sampling: {e}"))
+                            })?;
+                        if let Some(cache) = self.ngram_cache.as_mut() {
+                            train_ngram_append(cache, &seq, t, order);
+                        }
+                        generated_tokens.push(t);
+                        seq.push(t);
+                        next_token = t;
+                        pos += 1;
+                        if t == cand {
+                            accepted += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.ngram_accepted += accepted;
+                    self.maybe_auto_checkpoint(generated_tokens.len());
+                }
             }
+        } else {
+            for _ in 1..max_tokens {
+                if let Some(timeout_ms) = max_generation_time_ms {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    if elapsed >= timeout_ms {
+                        // Checkpoint on timeout before returning
+                        self.maybe_auto_checkpoint(generated_tokens.len());
+                        return Err(AtheerCoreError::Timeout {
+                            elapsed_ms: elapsed,
+                            tokens_generated: generated_tokens.len(),
+                        });
+                    }
+                }
 
-            let token_tensor = Tensor::new(&[next_token as i64][..], &device)
-                .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-                .unsqueeze(0)
-                .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
+                if self.is_stop_token(next_token) {
+                    break;
+                }
 
-            let logits = self
-                .model
-                .weights
-                .forward(&token_tensor, pos)
-                .map_err(|e| AtheerCoreError::GenerationFailed(format!("Forward: {e}")))?;
+                let token_tensor = Tensor::new(&[next_token as i64][..], &device)
+                    .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
+                    .unsqueeze(0)
+                    .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
 
-            next_token = self
-                .sampler
-                .sample(&logits, &generated_tokens)
-                .map_err(|e| AtheerCoreError::GenerationFailed(format!("Sampling: {e}")))?;
-            generated_tokens.push(next_token);
-            self.maybe_auto_checkpoint(generated_tokens.len());
-            pos += 1;
+                let logits = self
+                    .model
+                    .weights
+                    .forward(&token_tensor, pos)
+                    .map_err(|e| AtheerCoreError::GenerationFailed(format!("Forward: {e}")))?;
 
-            if pos >= self.max_seq_len {
-                break;
+                next_token = self
+                    .sampler
+                    .sample(&logits, &generated_tokens)
+                    .map_err(|e| AtheerCoreError::GenerationFailed(format!("Sampling: {e}")))?;
+                generated_tokens.push(next_token);
+                self.maybe_auto_checkpoint(generated_tokens.len());
+                pos += 1;
+
+                if pos >= self.max_seq_len {
+                    break;
+                }
             }
         }
 
@@ -462,10 +664,18 @@ impl InferenceEngine {
 
     /// Generate text speculatively using a draft model.
     ///
-    /// The draft model proposes `max_draft_depth` candidate tokens per cycle.
-    /// The target (this) model verifies all candidates in a single forward pass
-    /// and either accepts or rejects them. Accepted tokens are kept; the first
-    /// rejected token is replaced by the target model's own sampled token.
+    /// The draft model proposes `max_draft_depth` candidate tokens per
+    /// cycle; the target (this) model verifies them sequentially with
+    /// early exit. Each verify forward inputs the previous accepted
+    /// token, so rejected draft tokens never enter the target KV
+    /// cache. The draft KV cache is truncated back to the accepted
+    /// prefix after each cycle (requires draft KV truncate support:
+    /// Llama/Gemma4 drafts; LFM2 drafts are rejected). Output is
+    /// identical to plain decoding with the same sampler: a draft
+    /// token is kept only when it equals the target's sampled token.
+    ///
+    /// The draft must share the target's tokenizer/vocabulary (token
+    /// ids are compared directly).
     ///
     /// `acceptance_callback(accepted, total_draft)` is called after each cycle
     /// so the orchestrator can track statistics via `SpeculativeDecoder`.
@@ -480,6 +690,14 @@ impl InferenceEngine {
     ) -> Result<(String, u32, u64)> {
         let start = Instant::now();
         let device = self.model.device.clone();
+        let draft_device = draft_engine.model.device.clone();
+
+        if !draft_engine.model.weights.supports_kv_truncate() {
+            return Err(AtheerCoreError::GenerationFailed(
+                "speculative decoding requires a draft model with KV truncate support (Llama/Gemma4)"
+                    .to_string(),
+            ));
+        }
 
         self.check_input_blocked(prompt)?;
 
@@ -489,77 +707,48 @@ impl InferenceEngine {
         let turn_start = self.last_pos;
 
         self.maybe_evict(prompt_len);
+        draft_engine.maybe_evict(prompt_len);
 
-        let input_tensor = Tensor::new(
-            input_ids
-                .iter()
-                .map(|x| *x as i64)
-                .collect::<Vec<_>>()
-                .as_slice(),
-            &device,
-        )
-        .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-        .unsqueeze(0)
-        .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
+        let make_tensor = |toks: &[u32], dev: &candle_core::Device| {
+            Tensor::new(
+                toks.iter()
+                    .map(|x| *x as i64)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                dev,
+            )
+            .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
+            .unsqueeze(0)
+            .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))
+        };
 
-        let _logits = self
+        // Target prefill -> first token.
+        let input_tensor = make_tensor(&input_ids, &device)?;
+        let logits = self
             .model
             .weights
             .forward(&input_tensor, self.last_pos)
             .map_err(|e| AtheerCoreError::GenerationFailed(format!("Prompt forward: {e}")))?;
-
         let mut next_token = self
             .sampler
-            .sample(&_logits, &generated_tokens)
+            .sample(&logits, &generated_tokens)
             .map_err(|e| AtheerCoreError::GenerationFailed(format!("Sampling: {e}")))?;
         generated_tokens.push(next_token);
 
-        let draft_device = draft_engine.model.device.clone();
-        let draft_input_tensor = Tensor::new(
-            input_ids
-                .iter()
-                .map(|x| *x as i64)
-                .collect::<Vec<_>>()
-                .as_slice(),
-            &draft_device,
-        )
-        .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-        .unsqueeze(0)
-        .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
-
-        draft_engine
+        // Draft prefill (same token ids; shared-vocab assumption).
+        let draft_input_tensor = make_tensor(&input_ids, &draft_device)?;
+        let _draft_logits = draft_engine
             .model
             .weights
             .forward(&draft_input_tensor, draft_engine.last_pos)
             .map_err(|e| AtheerCoreError::GenerationFailed(format!("Draft prefill: {e}")))?;
 
+        // Absolute position of `next_token` (its embedding is not yet
+        // in either KV cache; both prefills covered the prompt only).
         let mut target_pos = self.last_pos + prompt_len;
         let mut draft_pos = draft_engine.last_pos + prompt_len;
 
-        let tok_tensor = Tensor::new(&[next_token as i64][..], &device)
-            .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-            .unsqueeze(0)
-            .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
-
-        let _target_logit = self
-            .model
-            .weights
-            .forward(&tok_tensor, target_pos - 1)
-            .map_err(|e| AtheerCoreError::GenerationFailed(format!("Forward: {e}")))?;
-
-        let draft_tok_tensor = Tensor::new(&[next_token as i64][..], &draft_device)
-            .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-            .unsqueeze(0)
-            .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
-
-        draft_engine
-            .model
-            .weights
-            .forward(&draft_tok_tensor, draft_pos - 1)
-            .map_err(|e| AtheerCoreError::GenerationFailed(format!("Draft forward: {e}")))?;
-
         while (generated_tokens.len() as u32) < max_tokens {
-            // Timeout check
             if let Some(timeout_ms) = max_generation_time_ms {
                 let elapsed = start.elapsed().as_millis() as u64;
                 if elapsed >= timeout_ms {
@@ -570,127 +759,84 @@ impl InferenceEngine {
                     });
                 }
             }
-
             if self.is_stop_token(next_token) {
                 break;
             }
+            if target_pos >= self.max_seq_len || draft_pos >= draft_engine.max_seq_len {
+                break;
+            }
 
-            let draft_depth =
-                max_draft_depth.min((max_tokens - generated_tokens.len() as u32) as usize);
+            let depth = max_draft_depth
+                .max(1)
+                .min((max_tokens - generated_tokens.len() as u32) as usize);
 
-            let mut draft_tokens: Vec<u32> = Vec::with_capacity(draft_depth);
-            let mut draft_log_probs: Vec<f32> = Vec::with_capacity(draft_depth);
-
-            for _ in 0..draft_depth {
-                let dt_tensor = Tensor::new(&[next_token as i64][..], &draft_device)
-                    .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-                    .unsqueeze(0)
-                    .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
-
+            // Draft proposes `depth` tokens. Draft forwards append
+            // `next_token` and each proposed token except the last.
+            let cycle_start = draft_pos;
+            let mut draft_tokens: Vec<u32> = Vec::with_capacity(depth);
+            let mut prev = next_token;
+            for _ in 0..depth {
+                if draft_pos >= draft_engine.max_seq_len {
+                    break;
+                }
+                let t = make_tensor(&[prev], &draft_device)?;
                 let d_logits = draft_engine
                     .model
                     .weights
-                    .forward(&dt_tensor, draft_pos)
+                    .forward(&t, draft_pos)
                     .map_err(|e| {
                         AtheerCoreError::GenerationFailed(format!("Draft propose: {e}"))
                     })?;
-
-                let d_token = draft_engine
+                let d = draft_engine
                     .sampler
-                    .sample(&d_logits, &draft_tokens)
+                    .sample(&d_logits, &generated_tokens)
                     .map_err(|e| AtheerCoreError::GenerationFailed(format!("Draft sample: {e}")))?;
-
-                let d_log_prob = extract_log_prob(&d_logits, d_token).unwrap_or(-0.1);
-
-                draft_tokens.push(d_token);
-                draft_log_probs.push(d_log_prob);
-                next_token = d_token;
+                draft_tokens.push(d);
+                prev = d;
                 draft_pos += 1;
             }
 
-            next_token = *generated_tokens.last().unwrap_or(&0);
-
-            let mut target_tokens: Vec<u32> = Vec::with_capacity(draft_depth);
-            for &draft_tok in &draft_tokens {
-                let t_tensor = Tensor::new(&[draft_tok as i64][..], &device)
-                    .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-                    .unsqueeze(0)
-                    .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
-
-                let t_logits = self
-                    .model
-                    .weights
-                    .forward(&t_tensor, target_pos)
-                    .map_err(|e| {
-                        AtheerCoreError::GenerationFailed(format!("Target verify: {e}"))
-                    })?;
-
-                let t_token = self
+            // Target verifies sequentially with early exit. Each step
+            // forwards the previous accepted token (initially `next`)
+            // and samples the candidate for the current position.
+            let mut accepted: usize = 0;
+            for cand in &draft_tokens {
+                if (generated_tokens.len() as u32) >= max_tokens || target_pos >= self.max_seq_len {
+                    break;
+                }
+                let t = make_tensor(&[next_token], &device)?;
+                let t_logits = self.model.weights.forward(&t, target_pos).map_err(|e| {
+                    AtheerCoreError::GenerationFailed(format!("Target verify: {e}"))
+                })?;
+                let sampled = self
                     .sampler
                     .sample(&t_logits, &generated_tokens)
                     .map_err(|e| {
                         AtheerCoreError::GenerationFailed(format!("Target sample: {e}"))
                     })?;
-
-                target_tokens.push(t_token);
+                generated_tokens.push(sampled);
+                next_token = sampled;
                 target_pos += 1;
+                if sampled == *cand {
+                    accepted += 1;
+                } else {
+                    break;
+                }
             }
 
-            let accepted_count = draft_tokens
-                .iter()
-                .zip(target_tokens.iter())
-                .take_while(|(d, t)| d == t)
-                .count();
+            acceptance_callback(accepted, draft_tokens.len());
 
-            let accepted_slice = &draft_tokens[..accepted_count];
-            generated_tokens.extend_from_slice(accepted_slice);
-
-            if accepted_count < target_tokens.len() {
-                generated_tokens.push(target_tokens[accepted_count]);
-                target_pos += 1;
-
-                draft_pos = draft_engine.last_pos + prompt_len + generated_tokens.len();
-            } else {
-                let extra_tensor =
-                    Tensor::new(&[draft_tokens[draft_depth - 1] as i64][..], &device)
-                        .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-                        .unsqueeze(0)
-                        .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
-
-                let extra_logits = self
-                    .model
-                    .weights
-                    .forward(&extra_tensor, target_pos - 1)
-                    .map_err(|e| AtheerCoreError::GenerationFailed(format!("Target extra: {e}")))?;
-
-                let extra_token = self
-                    .sampler
-                    .sample(&extra_logits, &generated_tokens)
-                    .map_err(|e| {
-                        AtheerCoreError::GenerationFailed(format!("Target sample: {e}"))
-                    })?;
-
-                generated_tokens.push(extra_token);
-                target_pos += 1;
-
-                let sync_tensor = Tensor::new(&[extra_token as i64][..], &draft_device)
-                    .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?
-                    .unsqueeze(0)
-                    .map_err(|e| AtheerCoreError::GenerationFailed(e.to_string()))?;
-
-                draft_engine
-                    .model
-                    .weights
-                    .forward(&sync_tensor, draft_pos - 1)
-                    .map_err(|e| AtheerCoreError::GenerationFailed(format!("Draft sync: {e}")))?;
-                draft_pos += 1;
-
-                self.maybe_auto_checkpoint(generated_tokens.len());
-                continue;
-            };
-
-            let total_draft = draft_tokens.len();
-            acceptance_callback(accepted_count, total_draft);
+            // Roll draft KV back to the accepted prefix: tokens
+            // [cycle_start .. cycle_start+accepted] are correct
+            // (cycle_start holds `next` at cycle entry, always kept),
+            // i.e. keep cycle_start + max(accepted, 1) positions.
+            let keep = cycle_start + accepted.max(1);
+            draft_engine
+                .model
+                .weights
+                .truncate_kv_cache(keep)
+                .map_err(|e| AtheerCoreError::GenerationFailed(format!("Draft truncate: {e}")))?;
+            draft_pos = keep;
 
             self.maybe_auto_checkpoint(generated_tokens.len());
         }
@@ -699,6 +845,7 @@ impl InferenceEngine {
 
         self.last_pos = target_pos;
         self.turn_history.push((turn_start, target_pos));
+        draft_engine.last_pos = draft_pos;
 
         let elapsed = start.elapsed().as_millis() as u64;
         let text = self.tokenizer.decode(&generated_tokens, true);
@@ -1114,6 +1261,41 @@ impl InferenceEngine {
         &self.latency
     }
 
+    /// Human-readable description of the candle device the model runs on
+    /// (e.g. `Cpu`, `Metal(1)`, `Vulkan(0)`), for telemetry/reporting.
+    pub fn device_description(&self) -> String {
+        format!("{:?}", self.model.device)
+    }
+
+    /// Native context length reported by the loaded model's metadata.
+    pub fn model_context_size(&self) -> usize {
+        self.model.context_size()
+    }
+
+    /// CPU thread count candle will use for parallel CPU kernels
+    /// (`RAYON_NUM_THREADS` env if set, else available parallelism as
+    /// pinned at engine construction). For benchmark reporting.
+    pub fn cpu_thread_count(&self) -> usize {
+        candle_core::utils::get_num_threads()
+    }
+
+    /// Name of the accelerator backend selected for this engine
+    /// (e.g. `metal`, `vulkan`, `cpu`), or `"direct"` when the engine was
+    /// constructed with an explicit model/device and no backend manager.
+    #[cfg(feature = "auto-backend")]
+    pub fn backend_name(&self) -> String {
+        self.backend
+            .as_ref()
+            .map(|b| b.current().name().to_string())
+            .unwrap_or_else(|| "direct".to_string())
+    }
+
+    /// Name of the accelerator backend selected for this engine.
+    #[cfg(not(feature = "auto-backend"))]
+    pub fn backend_name(&self) -> String {
+        "direct".to_string()
+    }
+
     /// Reset the latency tracker.
     pub fn reset_latency_tracking(&mut self) {
         self.latency.reset();
@@ -1393,7 +1575,29 @@ impl InferenceEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::Device;
+
+    #[test]
+    fn test_pin_default_thread_env_sets_rayon_threads() {
+        // Clear any inherited overrides, pin, and verify the derived
+        // count is available parallelism and readable via candle.
+        std::env::remove_var("RAYON_NUM_THREADS");
+        std::env::remove_var("CANDLE_NUM_THREADS");
+        pin_default_thread_env();
+        let expected = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0);
+        assert_eq!(
+            std::env::var("RAYON_NUM_THREADS").unwrap(),
+            expected.to_string()
+        );
+        assert_eq!(candle_core::utils::get_num_threads(), expected);
+        // Idempotent: existing override is respected.
+        std::env::set_var("RAYON_NUM_THREADS", "3");
+        pin_default_thread_env();
+        assert_eq!(std::env::var("RAYON_NUM_THREADS").unwrap(), "3");
+        assert_eq!(candle_core::utils::get_num_threads(), 3);
+        std::env::remove_var("RAYON_NUM_THREADS");
+    }
 
     /// Structural test: verify that the InferenceEngine builder methods
     /// can be chained without a real model (pure unit test).
@@ -1408,36 +1612,6 @@ mod tests {
     fn test_with_moderation_no_panic() {
         // The method exists and accepts Option<ContentModeration>.
         // Full test requires a real model to construct InferenceEngine.
-    }
-
-    #[test]
-    fn test_extract_log_prob_returns_correct_token() {
-        // Logits with highest value at index 2
-        let logits =
-            Tensor::from_vec(vec![0.1_f32, 0.2, 5.0, 0.3, 0.05], (1, 5), &Device::Cpu).unwrap();
-        let prob = extract_log_prob(&logits, 2).unwrap();
-        // Index 2 should have the highest probability (positive ln after softmax)
-        assert!(
-            prob < 0.0,
-            "log prob of max token should be negative: {prob}"
-        );
-        // And it should be greater (less negative) than for a non-max token
-        let prob_other = extract_log_prob(&logits, 0).unwrap();
-        assert!(
-            prob > prob_other,
-            "max token log prob should be highest: {prob} > {prob_other}"
-        );
-    }
-
-    #[test]
-    fn test_extract_log_prob_negative_but_not_nan() {
-        // All logits equal → uniform distribution
-        let logits = Tensor::from_vec(vec![0.0_f32; 6], (1, 6), &Device::Cpu).unwrap();
-        for i in 0..6 {
-            let prob = extract_log_prob(&logits, i).unwrap();
-            assert!(prob.is_finite(), "log prob must be finite");
-            assert!(prob < 0.0, "uniform prob must be negative: {prob}");
-        }
     }
 
     /// Unit test: verify InferenceEngineConfig default values.
@@ -1478,6 +1652,126 @@ mod tests {
 
         // The engine should have accumulated at least 2 turns of history
         assert_eq!(engine.turn_history.len(), 2);
+    }
+
+    /// Integration test: NGram drafting must not change greedy output.
+    /// Draft tokens are accepted only when they equal the sampled
+    /// token, so plain and NGram runs must match exactly.
+    #[test]
+    fn test_ngram_drafting_matches_plain_greedy() {
+        let Some(model_path) = crate::test_model::ensure_test_model() else {
+            return;
+        };
+        let device = candle_core::Device::Cpu;
+        let greedy = crate::sampler::SamplingConfig {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            seed: 42,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            min_p: None,
+        };
+        let load_engine = |ngram: bool| {
+            let model = Model::from_gguf(&model_path, &device, None).unwrap();
+            let tokenizer = crate::tokenizer::Tokenizer::from_file(
+                std::path::PathBuf::from(&model_path).with_extension("json"),
+            )
+            .unwrap();
+            let mut engine = InferenceEngine::new(model, tokenizer, greedy, 4096).unwrap();
+            if ngram {
+                engine.set_ngram_drafting(true, 3);
+            }
+            engine
+        };
+        // Prompt ends mid-repetition ("...over the lazy"): the last
+        // trigrams appeared earlier in the prompt, so NGram lookup
+        // must propose drafts at the first decode steps.
+        let prompt = "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy";
+        let (plain_text, _, _) = load_engine(false).generate(prompt, 16, None).unwrap();
+        let mut ngram_engine = load_engine(true);
+        let (ngram_text, _, _) = ngram_engine.generate(prompt, 16, None).unwrap();
+        let (proposed, accepted) = ngram_engine.ngram_stats();
+        eprintln!(
+            "ngram drafting: proposed={proposed} accepted={accepted} cache_size={}",
+            ngram_engine.ngram_cache_size()
+        );
+        eprintln!("plain text: {plain_text:?}");
+        eprintln!("ngram text: {ngram_text:?}");
+        assert_eq!(
+            plain_text, ngram_text,
+            "NGram drafting diverged from plain greedy decoding"
+        );
+        assert!(proposed > 0, "expected NGram drafts on a repetitive prompt");
+    }
+
+    /// Integration test: speculative decoding with the draft engine
+    /// being an identical copy of the target must accept every draft
+    /// token (identical logits at identical positions) and produce
+    /// byte-identical greedy output to plain decoding. Catches
+    /// position-accounting bugs in generate_speculative.
+    ///
+    /// Skips when the test model has no KV-truncate support (e.g. the
+    /// LFM2 model CI downloads): generate_speculative rejects such
+    /// drafts by design.
+    #[test]
+    fn test_speculative_identical_draft_matches_plain() {
+        let Some(model_path) = crate::test_model::ensure_test_model() else {
+            return;
+        };
+        let tokenizer_path = std::env::var("ATHEER_TOKENIZER_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&model_path).with_extension("json"));
+        if !tokenizer_path.exists() {
+            eprintln!("skipping speculative test: tokenizer not found (set ATHEER_TOKENIZER_PATH)");
+            return;
+        }
+        let device = candle_core::Device::Cpu;
+        let greedy = crate::sampler::SamplingConfig {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            seed: 42,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            min_p: None,
+        };
+        let load = |path: &std::path::PathBuf| {
+            let model = Model::from_gguf(path, &device, None).unwrap();
+            let tokenizer = crate::tokenizer::Tokenizer::from_file(&tokenizer_path).unwrap();
+            InferenceEngine::new(model, tokenizer, greedy, 4096).unwrap()
+        };
+        let prompt = "The quick brown fox jumps over the lazy dog.";
+        let (plain_text, _, _) = load(&model_path).generate(prompt, 8, None).unwrap();
+
+        let mut target = load(&model_path);
+        let mut draft = load(&model_path);
+        if !draft.model.weights.supports_kv_truncate() {
+            eprintln!(
+                "skipping speculative test: test model has no KV truncate support (needs Llama/Gemma4)"
+            );
+            return;
+        }
+        let (mut total_accepted, mut total_proposed) = (0u64, 0u64);
+        let (spec_text, _, _) = target
+            .generate_speculative(prompt, 8, &mut draft, 4, None, |a, t| {
+                total_accepted += a as u64;
+                total_proposed += t as u64;
+            })
+            .unwrap();
+        eprintln!(
+            "speculative identical-draft: proposed={total_proposed} accepted={total_accepted}"
+        );
+        eprintln!("plain text: {plain_text:?}");
+        eprintln!("spec text: {spec_text:?}");
+        assert_eq!(plain_text, spec_text);
+        assert!(total_proposed > 0, "expected draft proposals");
+        assert_eq!(
+            total_accepted, total_proposed,
+            "identical draft must accept every proposal (position bug?)"
+        );
     }
 
     /// Integration test: system prompt isolation ensures conversation

@@ -248,6 +248,7 @@ impl GgufValidator {
         let required: &[&str] = match arch {
             "llama" => &["llama.block_count"],
             "lfm2" => &["lfm2.block_count"],
+            "gemma4" => &["gemma4.block_count"],
             _ => return Ok(()),
         };
         for key in required {
@@ -537,6 +538,37 @@ mod tests {
         content
             .metadata
             .insert("lfm2.block_count".to_string(), Value::U32(32));
+        let validator = GgufValidator::new(1024 * 1024);
+        assert!(validator.validate_full(&content, 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn test_missing_required_metadata_for_gemma4_rejected() {
+        let mut content = make_content(1, 1);
+        content.metadata.insert(
+            "general.architecture".to_string(),
+            Value::String("gemma4".to_string()),
+        );
+        let validator = GgufValidator::new(1024 * 1024);
+        let result = validator.validate_full(&content, 1024 * 1024);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("gemma4.block_count"),
+            "expected missing metadata error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_gemma4_required_metadata_present_passes() {
+        let mut content = make_content(1, 2);
+        content.metadata.insert(
+            "general.architecture".to_string(),
+            Value::String("gemma4".to_string()),
+        );
+        content
+            .metadata
+            .insert("gemma4.block_count".to_string(), Value::U32(35));
         let validator = GgufValidator::new(1024 * 1024);
         assert!(validator.validate_full(&content, 1024 * 1024).is_ok());
     }

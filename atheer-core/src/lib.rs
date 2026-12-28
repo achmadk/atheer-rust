@@ -23,6 +23,7 @@ pub mod model_encryption;
 #[cfg(feature = "model-registry")]
 pub mod model_registry;
 pub mod model_verifier;
+pub mod ngram;
 pub mod privacy;
 pub mod production;
 pub mod quantization_resolver;

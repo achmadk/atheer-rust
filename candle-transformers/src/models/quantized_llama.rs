@@ -565,6 +565,20 @@ impl ModelWeights {
         }
     }
 
+    /// Truncate per-layer KV caches to at most `seq_len` positions
+    /// (dim 2). Used to roll back draft KV after speculative
+    /// verification rejects trailing draft tokens.
+    pub fn truncate_kv_cache(&mut self, seq_len: usize) -> Result<()> {
+        for layer in self.layers.iter_mut() {
+            if let Some((k, v)) = &layer.kv_cache {
+                if k.dims()[2] > seq_len {
+                    layer.kv_cache = Some((k.narrow(2, 0, seq_len)?, v.narrow(2, 0, seq_len)?));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns a flat CPU-memory copy of all layer KV cache entries.
     ///
     /// The returned vector has one entry per transformer layer:

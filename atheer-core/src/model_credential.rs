@@ -2,7 +2,10 @@
 ///
 /// This enum is designed to be UniFFI-compatible (all variants use
 /// record-like fields with `Vec<u8>` instead of `[u8; N]`).
-/// It is re-exported by `atheer-ffi` for use from Swift and Kotlin.
+/// `atheer-ffi` mirrors it as `AtheerModelCredential` for Swift/Kotlin;
+/// do not expose this type directly across the FFI boundary, or the
+/// generated bindings will import a separate `atheer_core` package
+/// that is not shipped.
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum ModelCredential {
     /// Key is provided by a remote server and stored in the platform

@@ -1,5 +1,4 @@
-use crate::{AtheerBackendType, AtheerGuardrailLevel, AtheerPrivacyMode};
-use atheer_core::model_credential::ModelCredential;
+use crate::{AtheerBackendType, AtheerGuardrailLevel, AtheerModelCredential, AtheerPrivacyMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -9,6 +8,10 @@ pub struct AtheerConfig {
     pub model_id: Option<String>,
     pub draft_model_path: Option<String>,
     pub adaptive: bool,
+    /// Effective context-length cap in tokens. `None` applies the mobile
+    /// RAM-policy default (8192); `Some(0)` means uncapped (the model's
+    /// GGUF-declared, loader-supported context); `Some(n)` caps at n.
+    pub max_context_len: Option<u32>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub quantization: String,
@@ -40,7 +43,7 @@ pub struct AtheerConfig {
     /// after process exit — same security level for V1).
     pub cache_encryption_key: Option<Vec<u8>>,
     #[serde(skip)]
-    pub model_credential: Option<ModelCredential>,
+    pub model_credential: Option<AtheerModelCredential>,
     /// Runtime privacy mode. When set to `Ephemeral`, the engine skips crash
     /// report writes, L3 cache persistence, and suppresses tracing output.
     /// When set to `Audited`, additional decision-point logging is enabled.
@@ -84,6 +87,7 @@ impl Default for AtheerConfig {
             model_id: None,
             draft_model_path: None,
             adaptive: true,
+            max_context_len: None,
             max_tokens: 512,
             temperature: 0.7,
             quantization: "q4_k_m".to_string(),

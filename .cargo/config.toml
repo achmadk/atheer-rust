@@ -1,0 +1,6 @@
+# Android aarch64 release builds: enable NEON + FEAT_DotProd so candle's
+# vectorized quantized kernels (incl. the Q4Kx8 repack path gated on
+# target_feature = "dotprod" in candle-core/src/quantized/mod.rs) are
+# compiled in instead of scalar fallbacks. Host (x86_64) builds unaffected.
+[target.aarch64-linux-android]
+rustflags = ["-C", "target-feature=+dotprod,+neon"]

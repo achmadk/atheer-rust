@@ -373,7 +373,6 @@ dependencies = [
  "chrono",
  "jni",
  "objc2",
- "objc2-foundation",
  "serde",
  "thiserror 2.0.20",
  "tracing",
@@ -3352,6 +3351,8 @@ version = "0.1.0"
 dependencies = [
  "atheer-accel",
  "atheer-core",
+ "atheer-hardware",
+ "candle-core",
  "clap",
  "criterion",
  "serde",

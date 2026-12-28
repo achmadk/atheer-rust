@@ -262,8 +262,8 @@ impl HardwareMonitor for IosMonitor {
     }
 
     fn memory_status(&self) -> MemoryStatus {
-        self.snapshot.lock().map_or_else(
-            |_| MemoryStatus {
+        self.snapshot.lock().map_or(
+            MemoryStatus {
                 available_mb: 0,
                 total_mb: 0,
                 low_memory_threshold_mb: 800,
