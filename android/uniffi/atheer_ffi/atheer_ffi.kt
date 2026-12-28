@@ -31,9 +31,6 @@ import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import uniffi.atheer_core.FfiConverterTypeModelCredential
-import uniffi.atheer_core.ModelCredential
-import uniffi.atheer_core.RustBuffer as RustBufferModelCredential
 
 // This is a helper for safely working with byte buffers returned from the Rust code.
 // A rust-owned buffer is represented by its capacity, its current length, and a
@@ -676,8 +673,6 @@ internal object IntegrityCheckingUniffiLib {
         uniffiCheckContractApiVersion(this)
         uniffiCheckApiChecksums(this)
     }
-
-    internal fun ensureInitialized() = Unit
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_crash_log_path(
     ): Int
     external fun uniffi_atheer_ffi_checksum_method_atheerengine_generate_stream(
@@ -730,11 +725,8 @@ internal object UniffiLib {
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "atheer_ffi"))
-        uniffi.atheer_core.uniffiEnsureInitialized()
         
     }
-
-    internal fun ensureInitialized() = Unit
     external fun uniffi_atheer_ffi_fn_clone_atheerengine(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     external fun uniffi_atheer_ffi_fn_free_atheerengine(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -954,10 +946,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
  * @suppress
  */
 public fun uniffiEnsureInitialized() {
-    // Call arbitrary methods on IntegrityCheckingUniffiLib and UniffiLib to ensure that
-    // their init blocks run. This ensures initialization across crates works as expected.
-    IntegrityCheckingUniffiLib.ensureInitialized()
-    UniffiLib.ensureInitialized()
+    IntegrityCheckingUniffiLib
+    // UniffiLib() initialized as objects are used, but we still need to explicitly
+    // reference it so initialization across crates works as expected.
+    UniffiLib
 }
 
 // Async support
@@ -1906,7 +1898,7 @@ data class AtheerConfig (
      */
     var `cacheEncryptionKey`: kotlin.ByteArray?
     , 
-    var `modelCredential`: ModelCredential?
+    var `modelCredential`: AtheerModelCredential?
     , 
     /**
      * Runtime privacy mode. When set to `Ephemeral`, the engine skips crash
@@ -2012,7 +2004,7 @@ public object FfiConverterTypeAtheerConfig: FfiConverterRustBuffer<AtheerConfig>
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalByteArray.read(buf),
-            FfiConverterOptionalTypeModelCredential.read(buf),
+            FfiConverterOptionalTypeAtheerModelCredential.read(buf),
             FfiConverterOptionalTypeAtheerPrivacyMode.read(buf),
             FfiConverterOptionalByteArray.read(buf),
             FfiConverterOptionalString.read(buf),
@@ -2051,7 +2043,7 @@ public object FfiConverterTypeAtheerConfig: FfiConverterRustBuffer<AtheerConfig>
             FfiConverterBoolean.allocationSize(value.`checkpointOnTerminate`) +
             FfiConverterBoolean.allocationSize(value.`clearOnLowMemory`) +
             FfiConverterOptionalByteArray.allocationSize(value.`cacheEncryptionKey`) +
-            FfiConverterOptionalTypeModelCredential.allocationSize(value.`modelCredential`) +
+            FfiConverterOptionalTypeAtheerModelCredential.allocationSize(value.`modelCredential`) +
             FfiConverterOptionalTypeAtheerPrivacyMode.allocationSize(value.`privacyMode`) +
             FfiConverterOptionalByteArray.allocationSize(value.`modelSignaturePublicKey`) +
             FfiConverterOptionalString.allocationSize(value.`modelExpectedSha256`) +
@@ -2089,7 +2081,7 @@ public object FfiConverterTypeAtheerConfig: FfiConverterRustBuffer<AtheerConfig>
             FfiConverterBoolean.write(value.`checkpointOnTerminate`, buf)
             FfiConverterBoolean.write(value.`clearOnLowMemory`, buf)
             FfiConverterOptionalByteArray.write(value.`cacheEncryptionKey`, buf)
-            FfiConverterOptionalTypeModelCredential.write(value.`modelCredential`, buf)
+            FfiConverterOptionalTypeAtheerModelCredential.write(value.`modelCredential`, buf)
             FfiConverterOptionalTypeAtheerPrivacyMode.write(value.`privacyMode`, buf)
             FfiConverterOptionalByteArray.write(value.`modelSignaturePublicKey`, buf)
             FfiConverterOptionalString.write(value.`modelExpectedSha256`, buf)
@@ -2753,6 +2745,138 @@ public object FfiConverterTypeAtheerInferenceMode: FfiConverterRustBuffer<Atheer
 
 
 
+/**
+ * FFI-local mirror of [`ModelCredential`].
+ *
+ * The core enum lives in `atheer-core`, so exposing it directly makes
+ * UniFFI treat it as an external type from the `atheer_core` crate and
+ * generate imports (`uniffi.atheer_core.*`) for a bindings package that
+ * is never shipped. Defining the enum here (like `AtheerGuardrailLevel`
+ * and `AtheerPrivacyMode`) keeps the generated bindings self-contained.
+ */
+sealed class AtheerModelCredential {
+    
+    data class ServerDistributed(
+        val `keyId`: kotlin.String, 
+        val `nonce`: kotlin.ByteArray, 
+        val `wrappedKey`: kotlin.ByteArray?) : AtheerModelCredential()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class DeviceDerived(
+        val `salt`: kotlin.ByteArray, 
+        val `nonce`: kotlin.ByteArray) : AtheerModelCredential()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class Custom(
+        val `schemeName`: kotlin.String, 
+        val `config`: kotlin.ByteArray) : AtheerModelCredential()
+        
+    {
+        
+
+        companion object
+    }
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAtheerModelCredential : FfiConverterRustBuffer<AtheerModelCredential>{
+    override fun read(buf: ByteBuffer): AtheerModelCredential {
+        return when(buf.getInt()) {
+            1 -> AtheerModelCredential.ServerDistributed(
+                FfiConverterString.read(buf),
+                FfiConverterByteArray.read(buf),
+                FfiConverterOptionalByteArray.read(buf),
+                )
+            2 -> AtheerModelCredential.DeviceDerived(
+                FfiConverterByteArray.read(buf),
+                FfiConverterByteArray.read(buf),
+                )
+            3 -> AtheerModelCredential.Custom(
+                FfiConverterString.read(buf),
+                FfiConverterByteArray.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: AtheerModelCredential): ULong = when(value) {
+        is AtheerModelCredential.ServerDistributed -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`keyId`)
+                + FfiConverterByteArray.allocationSize(value.`nonce`)
+                + FfiConverterOptionalByteArray.allocationSize(value.`wrappedKey`)
+            )
+        }
+        is AtheerModelCredential.DeviceDerived -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterByteArray.allocationSize(value.`salt`)
+                + FfiConverterByteArray.allocationSize(value.`nonce`)
+            )
+        }
+        is AtheerModelCredential.Custom -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`schemeName`)
+                + FfiConverterByteArray.allocationSize(value.`config`)
+            )
+        }
+    }
+
+    override fun write(value: AtheerModelCredential, buf: ByteBuffer) {
+        when(value) {
+            is AtheerModelCredential.ServerDistributed -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`keyId`, buf)
+                FfiConverterByteArray.write(value.`nonce`, buf)
+                FfiConverterOptionalByteArray.write(value.`wrappedKey`, buf)
+                Unit
+            }
+            is AtheerModelCredential.DeviceDerived -> {
+                buf.putInt(2)
+                FfiConverterByteArray.write(value.`salt`, buf)
+                FfiConverterByteArray.write(value.`nonce`, buf)
+                Unit
+            }
+            is AtheerModelCredential.Custom -> {
+                buf.putInt(3)
+                FfiConverterString.write(value.`schemeName`, buf)
+                FfiConverterByteArray.write(value.`config`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
 
 enum class AtheerPrivacyMode {
     
@@ -2956,38 +3080,6 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
 /**
  * @suppress
  */
-public object FfiConverterOptionalTypeModelCredential: FfiConverterRustBuffer<ModelCredential?> {
-    override fun read(buf: ByteBuffer): ModelCredential? {
-        if (buf.get().toInt() == 0) {
-            return null
-        }
-        return FfiConverterTypeModelCredential.read(buf)
-    }
-
-    override fun allocationSize(value: ModelCredential?): ULong {
-        if (value == null) {
-            return 1UL
-        } else {
-            return 1UL + FfiConverterTypeModelCredential.allocationSize(value)
-        }
-    }
-
-    override fun write(value: ModelCredential?, buf: ByteBuffer) {
-        if (value == null) {
-            buf.put(0)
-        } else {
-            buf.put(1)
-            FfiConverterTypeModelCredential.write(value, buf)
-        }
-    }
-}
-
-
-
-
-/**
- * @suppress
- */
 public object FfiConverterOptionalTypeAtheerBackendType: FfiConverterRustBuffer<AtheerBackendType?> {
     override fun read(buf: ByteBuffer): AtheerBackendType? {
         if (buf.get().toInt() == 0) {
@@ -3042,6 +3134,38 @@ public object FfiConverterOptionalTypeAtheerGuardrailLevel: FfiConverterRustBuff
         } else {
             buf.put(1)
             FfiConverterTypeAtheerGuardrailLevel.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAtheerModelCredential: FfiConverterRustBuffer<AtheerModelCredential?> {
+    override fun read(buf: ByteBuffer): AtheerModelCredential? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAtheerModelCredential.read(buf)
+    }
+
+    override fun allocationSize(value: AtheerModelCredential?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAtheerModelCredential.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AtheerModelCredential?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAtheerModelCredential.write(value, buf)
         }
     }
 }
@@ -3161,6 +3285,4 @@ public object FfiConverterSequenceTypeToolDefinition: FfiConverterRustBuffer<Lis
         }
     }
 }
-
-
 

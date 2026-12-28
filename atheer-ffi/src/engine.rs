@@ -366,7 +366,8 @@ impl AtheerEngine {
         let model = {
             let try_load = |dev: &candle_core::Device| -> std::result::Result<atheer_core::Model, AtheerError> {
                 if let Some(ref credential) = self.config.model_credential {
-                    let bytes = self.decrypt_with_credential(credential, model_path_str)?;
+                    let credential: ModelCredential = credential.clone().into();
+                    let bytes = self.decrypt_with_credential(&credential, model_path_str)?;
                     let mut cursor = std::io::Cursor::new(bytes);
                     atheer_core::Model::from_gguf_reader(&mut cursor, dev, expected_hash).map_err(|e| {
                         AtheerError::ModelLoadFailed {

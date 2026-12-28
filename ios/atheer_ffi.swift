@@ -998,7 +998,7 @@ public struct AtheerConfig: Equatable, Hashable {
      * after process exit — same security level for V1).
      */
     public var cacheEncryptionKey: Data?
-    public var modelCredential: ModelCredential?
+    public var modelCredential: AtheerModelCredential?
     /**
      * Runtime privacy mode. When set to `Ephemeral`, the engine skips crash
      * report writes, L3 cache persistence, and suppresses tracing output.
@@ -1093,7 +1093,7 @@ public struct AtheerConfig: Equatable, Hashable {
          * If `checkpoint_dir` is set but this is `None`, an ephemeral key is
          * generated per session (cache is still encrypted but unrecoverable
          * after process exit — same security level for V1).
-         */cacheEncryptionKey: Data?, modelCredential: ModelCredential?, 
+         */cacheEncryptionKey: Data?, modelCredential: AtheerModelCredential?, 
         /**
          * Runtime privacy mode. When set to `Ephemeral`, the engine skips crash
          * report writes, L3 cache persistence, and suppresses tracing output.
@@ -1214,7 +1214,7 @@ public struct FfiConverterTypeAtheerConfig: FfiConverterRustBuffer {
                 checkpointOnTerminate: FfiConverterBool.read(from: &buf), 
                 clearOnLowMemory: FfiConverterBool.read(from: &buf), 
                 cacheEncryptionKey: FfiConverterOptionData.read(from: &buf), 
-                modelCredential: FfiConverterOptionTypeModelCredential.read(from: &buf), 
+                modelCredential: FfiConverterOptionTypeAtheerModelCredential.read(from: &buf), 
                 privacyMode: FfiConverterOptionTypeAtheerPrivacyMode.read(from: &buf), 
                 modelSignaturePublicKey: FfiConverterOptionData.read(from: &buf), 
                 modelExpectedSha256: FfiConverterOptionString.read(from: &buf), 
@@ -1253,7 +1253,7 @@ public struct FfiConverterTypeAtheerConfig: FfiConverterRustBuffer {
         FfiConverterBool.write(value.checkpointOnTerminate, into: &buf)
         FfiConverterBool.write(value.clearOnLowMemory, into: &buf)
         FfiConverterOptionData.write(value.cacheEncryptionKey, into: &buf)
-        FfiConverterOptionTypeModelCredential.write(value.modelCredential, into: &buf)
+        FfiConverterOptionTypeAtheerModelCredential.write(value.modelCredential, into: &buf)
         FfiConverterOptionTypeAtheerPrivacyMode.write(value.privacyMode, into: &buf)
         FfiConverterOptionData.write(value.modelSignaturePublicKey, into: &buf)
         FfiConverterOptionString.write(value.modelExpectedSha256, into: &buf)
@@ -2113,6 +2113,101 @@ public func FfiConverterTypeAtheerInferenceMode_lower(_ value: AtheerInferenceMo
 
 
 
+/**
+ * FFI-local mirror of [`ModelCredential`].
+ *
+ * The core enum lives in `atheer-core`, so exposing it directly makes
+ * UniFFI treat it as an external type from the `atheer_core` crate and
+ * generate imports (`uniffi.atheer_core.*`) for a bindings package that
+ * is never shipped. Defining the enum here (like `AtheerGuardrailLevel`
+ * and `AtheerPrivacyMode`) keeps the generated bindings self-contained.
+ */
+
+public enum AtheerModelCredential: Equatable, Hashable {
+    
+    case serverDistributed(keyId: String, nonce: Data, wrappedKey: Data?
+    )
+    case deviceDerived(salt: Data, nonce: Data
+    )
+    case custom(schemeName: String, config: Data
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AtheerModelCredential: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAtheerModelCredential: FfiConverterRustBuffer {
+    typealias SwiftType = AtheerModelCredential
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AtheerModelCredential {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .serverDistributed(keyId: try FfiConverterString.read(from: &buf), nonce: try FfiConverterData.read(from: &buf), wrappedKey: try FfiConverterOptionData.read(from: &buf)
+        )
+        
+        case 2: return .deviceDerived(salt: try FfiConverterData.read(from: &buf), nonce: try FfiConverterData.read(from: &buf)
+        )
+        
+        case 3: return .custom(schemeName: try FfiConverterString.read(from: &buf), config: try FfiConverterData.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AtheerModelCredential, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .serverDistributed(keyId,nonce,wrappedKey):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(keyId, into: &buf)
+            FfiConverterData.write(nonce, into: &buf)
+            FfiConverterOptionData.write(wrappedKey, into: &buf)
+            
+        
+        case let .deviceDerived(salt,nonce):
+            writeInt(&buf, Int32(2))
+            FfiConverterData.write(salt, into: &buf)
+            FfiConverterData.write(nonce, into: &buf)
+            
+        
+        case let .custom(schemeName,config):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(schemeName, into: &buf)
+            FfiConverterData.write(config, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAtheerModelCredential_lift(_ buf: RustBuffer) throws -> AtheerModelCredential {
+    return try FfiConverterTypeAtheerModelCredential.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAtheerModelCredential_lower(_ value: AtheerModelCredential) -> RustBuffer {
+    return FfiConverterTypeAtheerModelCredential.lower(value)
+}
+
+
+
 
 public enum AtheerPrivacyMode: Equatable, Hashable {
     
@@ -2364,30 +2459,6 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeModelCredential: FfiConverterRustBuffer {
-    typealias SwiftType = ModelCredential?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeModelCredential.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeModelCredential.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeAtheerBackendType: FfiConverterRustBuffer {
     typealias SwiftType = AtheerBackendType?
 
@@ -2428,6 +2499,30 @@ fileprivate struct FfiConverterOptionTypeAtheerGuardrailLevel: FfiConverterRustB
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeAtheerGuardrailLevel.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeAtheerModelCredential: FfiConverterRustBuffer {
+    typealias SwiftType = AtheerModelCredential?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAtheerModelCredential.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAtheerModelCredential.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2602,7 +2697,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
-    uniffiEnsureAtheerCoreInitialized()
     return InitializationResult.ok
 }()
 

@@ -1,5 +1,4 @@
-use crate::{AtheerBackendType, AtheerGuardrailLevel, AtheerPrivacyMode};
-use atheer_core::model_credential::ModelCredential;
+use crate::{AtheerBackendType, AtheerGuardrailLevel, AtheerModelCredential, AtheerPrivacyMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -44,7 +43,7 @@ pub struct AtheerConfig {
     /// after process exit — same security level for V1).
     pub cache_encryption_key: Option<Vec<u8>>,
     #[serde(skip)]
-    pub model_credential: Option<ModelCredential>,
+    pub model_credential: Option<AtheerModelCredential>,
     /// Runtime privacy mode. When set to `Ephemeral`, the engine skips crash
     /// report writes, L3 cache persistence, and suppresses tracing output.
     /// When set to `Audited`, additional decision-point logging is enabled.
