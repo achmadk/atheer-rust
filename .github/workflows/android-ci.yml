@@ -535,6 +535,16 @@ jobs:
           EOF
           chmod +x run_nnapi_tests.sh
 
+      # ── KVM Permissions ─────────────────────────────────────────
+      # Without this the emulator falls back to software CPU emulation
+      # (-accel off) and fails to boot on GitHub runners, as in the
+      # candle-vulkan-tests job above.
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
       - uses: reactivecircus/android-emulator-runner@v2
         id: emulator
         with:
