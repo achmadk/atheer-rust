@@ -296,7 +296,9 @@ jobs:
 
       - name: Find test binary
         run: |
-          find target/x86_64-linux-android -name "candle_core*" -type f 2>/dev/null | head -20
+          # Current Cargo puts artifacts under release/build/<crate>/<hash>/out/,
+          # not release/deps/ (which no longer exists). Search recursively.
+          find target/x86_64-linux-android/release -name "vulkan_tests-*" -type f ! -name "*.d" 2>/dev/null | head -20
 
       # ── KVM Permissions ─────────────────────────────────────────
       - name: Enable KVM group permissions
@@ -321,13 +323,16 @@ jobs:
           adb shell chmod 777 /data/local/tmp/candle-test
 
           echo "Pushing test binary to device..."
-          # Search specifically in release/deps and filter out metadata extensions (.d, .rlib, .rmeta, .so)
-          TESTBIN=$(find target/x86_64-linux-android/release/deps -maxdepth 1 -type f -name "candle_core*" ! -name "*.d" ! -name "*.rlib" ! -name "*.rmeta" ! -name "*.so" | head -1)
+          # Search release/ recursively (current Cargo layout has no deps/ dir;
+          # artifacts live under build/<crate>/<hash>/out/) and filter out
+          # metadata extensions (.d, .rlib, .rmeta, .so). Run the vulkan_tests
+          # integration binary, not the candle_core lib-test binary.
+          TESTBIN=$(find target/x86_64-linux-android/release -type f -name "vulkan_tests-*" ! -name "*.d" ! -name "*.rlib" ! -name "*.rmeta" ! -name "*.so" | head -1)
 
           if [ -n "$TESTBIN" ]; then
             echo "Found binary: $TESTBIN"
-            adb push "$TESTBIN" /data/local/tmp/candle-test/candle_core_test
-            adb shell chmod +x /data/local/tmp/candle-test/candle_core_test
+            adb push "$TESTBIN" /data/local/tmp/candle-test/vulkan_tests
+            adb shell chmod +x /data/local/tmp/candle-test/vulkan_tests
           else
             echo "Test binary not found!"
             exit 1
@@ -335,7 +340,7 @@ jobs:
 
           echo "Running Vulkan smoke test..."
           # Set working dir AND override TMPDIR to the writable tmp directory
-          adb shell "cd /data/local/tmp/candle-test && TMPDIR=/data/local/tmp/candle-test ./candle_core_test --test-threads=1"
+          adb shell "cd /data/local/tmp/candle-test && TMPDIR=/data/local/tmp/candle-test ./vulkan_tests --test-threads=1"
 
           echo "Testing ADB connectivity..."
           adb devices
@@ -444,9 +449,12 @@ jobs:
 
       - name: Find NNAPI integration test binary
         run: |
-          find target/x86_64-linux-android/release/deps -maxdepth 1 -type f \
+          # Current Cargo puts artifacts under release/build/<crate>/<hash>/out/,
+          # not release/deps/ (which no longer exists). Search recursively so
+          # find cannot fail with "No such file or directory" under pipefail.
+          find target/x86_64-linux-android/release -type f \
             -name "nnapi_tests-*" ! -name "*.d" 2>/dev/null | head -20
-          find target/x86_64-linux-android/release/deps -maxdepth 1 -type f \
+          find target/x86_64-linux-android/release -type f \
             -name "nnapi_ahb_ffi_tests-*" ! -name "*.d" 2>/dev/null | head -20
 
       - name: Generate emulator test script
@@ -468,7 +476,7 @@ jobs:
           # execution code is built on top of it. The previous attempt failed by skipping
           # this. cargo names this binary `nnapi_ahb_ffi_tests-<hash>`.
           echo "Locating nnapi_ahb_ffi_tests FFI smoke binary..."
-          FFIBIN=$(find target/x86_64-linux-android/release/deps -maxdepth 1 -type f \
+          FFIBIN=$(find target/x86_64-linux-android/release -type f \
             -name "nnapi_ahb_ffi_tests-*" ! -name "*.d" ! -name "*.rlib" ! -name "*.rmeta" ! -name "*.so" | head -1)
 
           if [ -n "$FFIBIN" ]; then
@@ -491,7 +499,7 @@ jobs:
           # cargo names the integration-test binary after the source file
           # (candle-core/tests/nnapi_tests.rs) as `nnapi_tests-<hash>`. Do NOT use the
           # `candle_core-<hash>` lib-test binary here: it does not contain these tests.
-          TESTBIN=$(find target/x86_64-linux-android/release/deps -maxdepth 1 -type f \
+          TESTBIN=$(find target/x86_64-linux-android/release -type f \
             -name "nnapi_tests-*" ! -name "*.d" ! -name "*.rlib" ! -name "*.rmeta" ! -name "*.so" | head -1)
 
           if [ -z "$TESTBIN" ]; then
